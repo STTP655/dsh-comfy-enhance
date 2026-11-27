@@ -96,6 +96,10 @@ window.__ModuleLoader__.load({
         remoteFormat: 'png',
         remoteCount: 1,
         remoteAspect: '1:1',
+        remoteSizeAspect: 'free',
+        remoteSizeMode: 'preset',
+        remoteSizeW: '',
+        remoteSizeH: '',
         remoteOptimizer: false,
         workspaceView: 'chooser',
         t2iPrompt: '',
@@ -126,6 +130,7 @@ window.__ModuleLoader__.load({
         viewerPanelWidth: 360,
         albumTheme: 'dark',
         albumDir: '',
+        recentDirs: [],
         zoomSummaryHeight: 54,
         zoomDescHeight: 68,
         zoomPanelWidth: 260,
@@ -173,6 +178,10 @@ window.__ModuleLoader__.load({
               remoteFormat: typeof parsed.remoteFormat === 'string' ? parsed.remoteFormat : 'png',
               remoteCount: typeof parsed.remoteCount === 'number' ? parsed.remoteCount : 1,
               remoteAspect: typeof parsed.remoteAspect === 'string' ? parsed.remoteAspect : '1:1',
+              remoteSizeAspect: typeof parsed.remoteSizeAspect === 'string' ? parsed.remoteSizeAspect : 'free',
+              remoteSizeMode: parsed.remoteSizeMode === 'custom' ? 'custom' : 'preset',
+              remoteSizeW: typeof parsed.remoteSizeW === 'string' ? parsed.remoteSizeW : '',
+              remoteSizeH: typeof parsed.remoteSizeH === 'string' ? parsed.remoteSizeH : '',
               remoteOptimizer: Boolean(parsed.remoteOptimizer),
               workspaceView: ['chooser', 'local', 'online', 'text2img', 'comic'].includes(parsed.workspaceView)
                 ? parsed.workspaceView
@@ -216,6 +225,9 @@ window.__ModuleLoader__.load({
                 typeof parsed.viewerPanelWidth === 'number' ? parsed.viewerPanelWidth : 360,
               albumTheme: parsed.albumTheme === 'light' ? 'light' : 'dark',
               albumDir: typeof parsed.albumDir === 'string' ? parsed.albumDir : '',
+              recentDirs: Array.isArray(parsed.recentDirs)
+                ? parsed.recentDirs.filter((value) => typeof value === 'string' && value).slice(0, 8)
+                : [],
               zoomSummaryHeight:
                 typeof parsed.zoomSummaryHeight === 'number' ? parsed.zoomSummaryHeight : 54,
               zoomDescHeight:
@@ -293,41 +305,219 @@ window.__ModuleLoader__.load({
       }
     }
 
-    /** In-page directory browser: path bar + drive/folder list + confirm. */
+    // ------------------------------------------------------- directory picker
+
+    let pickerStyleReady = false
+
+    /** Picker styles: hover and selection states cannot be expressed inline. */
+    function ensurePickerStyle() {
+      if (pickerStyleReady) return
+      pickerStyleReady = true
+      if (typeof document === 'undefined' || !document.head) return
+      const style = document.createElement('style')
+      style.dataset.dshComfyPicker = '1'
+      style.textContent = [
+        '.dshComfyPick{display:flex;flex-direction:column;width:720px;max-width:calc(100vw - 32px);height:520px;max-height:calc(100vh - 72px);border-radius:14px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base);box-shadow:0 24px 70px rgba(0,0,0,.32);overflow:hidden;animation:dshPageIn 200ms cubic-bezier(.22,1,.36,1) both}',
+        '.dshComfyPickHead{flex:none;display:flex;align-items:center;gap:8px;padding:11px 14px;border-bottom:1px solid var(--dsw-alias-border-l2)}',
+        '.dshComfyPickTitle{font-size:13px;font-weight:600}',
+        '.dshComfyPickX{width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;padding:0;border:0;border-radius:50%;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);font:inherit;font-size:13px;cursor:pointer}',
+        '.dshComfyPickBody{flex:1;min-height:0;display:flex}',
+        '.dshComfyPickRail{flex:none;width:178px;min-height:0;overflow-y:auto;padding:8px;border-right:1px solid var(--dsw-alias-border-l1);background:var(--dsw-alias-bg-layer-1)}',
+        '.dshComfyPickRailTitle{padding:7px 6px 3px;font-size:9.5px;font-weight:600;letter-spacing:.04em;color:var(--dsw-alias-label-secondary)}',
+        '.dshComfyPickRailRow{display:flex;align-items:center;gap:6px;width:100%;box-sizing:border-box;padding:5px 7px;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:11px;text-align:left;cursor:pointer}',
+        '.dshComfyPickRailRow:hover{background:var(--dsw-alias-bg-layer-2)}',
+        '.dshComfyPickRailRow span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.dshComfyPickMain{flex:1;min-width:0;display:flex;flex-direction:column}',
+        '.dshComfyPickBar{flex:none;display:flex;align-items:center;gap:6px;padding:8px 10px;border-bottom:1px solid var(--dsw-alias-border-l1)}',
+        '.dshComfyPickBtn{flex:none;display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:10.5px;cursor:pointer}',
+        '.dshComfyPickBtn:hover:not(:disabled){background:var(--dsw-alias-bg-layer-2)}',
+        '.dshComfyPickBtn:disabled{opacity:.42;cursor:default}',
+        '.dshComfyPickBtnPrimary{border-color:#3b82f6;background:#3b82f6;color:#fff;font-weight:600}',
+        '.dshComfyPickBtnPrimary:hover:not(:disabled){border-color:#2563eb;background:#2563eb}',
+        '.dshComfyPickInput{flex:1;min-width:0;box-sizing:border-box;padding:5px 9px;border-radius:7px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font:inherit;font-size:11px;outline:none}',
+        '.dshComfyPickInput:focus{border-color:#3b82f6}',
+        '.dshComfyPickCrumbs{flex:1;min-width:0;display:flex;align-items:center;gap:1px;overflow:hidden}',
+        '.dshComfyPickCrumb{max-width:132px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:2px 5px;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:10.5px;cursor:pointer}',
+        '.dshComfyPickCrumb:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+        '.dshComfyPickCrumb[data-last="1"]{color:var(--dsw-alias-label-primary);font-weight:600}',
+        '.dshComfyPickSep{flex:none;color:var(--dsw-alias-label-secondary);opacity:.55}',
+        '.dshComfyPickRun{flex:none;height:2px;background:linear-gradient(90deg,transparent,#3b82f6,transparent);background-size:45% 100%;background-repeat:no-repeat;animation:dshComfyPickRun 900ms linear infinite}',
+        '@keyframes dshComfyPickRun{from{background-position:-50% 0}to{background-position:150% 0}}',
+        '.dshComfyPickFilter{flex:none;display:flex;align-items:center;gap:6px;padding:6px 10px;border-bottom:1px solid var(--dsw-alias-border-l1)}',
+        '.dshComfyPickList{flex:1;min-height:0;overflow-y:auto;padding:6px;outline:none;transition:opacity .12s ease}',
+        '.dshComfyPickList[data-busy="1"]{opacity:.45}',
+        '.dshComfyPickRow{display:flex;align-items:center;gap:7px;width:100%;box-sizing:border-box;padding:6px 8px;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:11.5px;text-align:left;cursor:pointer}',
+        '.dshComfyPickRow:hover{background:var(--dsw-alias-bg-layer-2)}',
+        '.dshComfyPickRow[data-on="1"]{background:rgba(59,130,246,.16)}',
+        '.dshComfyPickRow[data-on="1"]:hover{background:rgba(59,130,246,.22)}',
+        '.dshComfyPickRow[data-hidden="1"]{opacity:.55}',
+        '.dshComfyPickName{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.dshComfyPickNote{padding:7px 12px;font-size:10.5px;line-height:1.6;color:var(--dsw-alias-label-secondary);border-bottom:1px solid var(--dsw-alias-border-l1)}',
+        '.dshComfyPickNote[data-error="1"]{display:flex;align-items:center;gap:8px;color:var(--dsw-alias-state-error-primary)}',
+        '.dshComfyPickEmpty{padding:22px 14px;font-size:11px;line-height:1.8;color:var(--dsw-alias-label-secondary);text-align:center}',
+        '.dshComfyPickFoot{flex:none;display:flex;align-items:center;gap:8px;padding:9px 12px;border-top:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1)}',
+        '.dshComfyPickWhere{flex:1;min-width:0;font-size:10px;color:var(--dsw-alias-label-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+        '.dshComfyPickWhere b{font-weight:600;color:var(--dsw-alias-label-primary)}',
+        '.dshComfyPickRowBtn{flex:none;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;border-radius:5px;background:transparent;color:var(--dsw-alias-label-secondary);opacity:0;cursor:pointer;transition:opacity .1s ease}',
+        '.dshComfyPickRow:hover .dshComfyPickRowBtn,.dshComfyPickRowBtn:focus-visible{opacity:.8}',
+        '.dshComfyPickRowBtn:hover{opacity:1;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}',
+        '.dshComfyPickRow[data-editing="1"]{background:var(--dsw-alias-bg-layer-2)}',
+        '.dshComfyPickRenameInput{flex:1;min-width:0;padding:3px 7px;font-size:11.5px}',
+      ].join('')
+      document.head.appendChild(style)
+    }
+
+    /** Crumbs rebuilt from a path, for a host that reports only `path`. */
+    function crumbsOfPath(value) {
+      const path = String(value || '')
+      if (!path) return []
+      if (path.slice(0, 2) === '\\\\') {
+        const parts = path.slice(2).split('\\').filter(Boolean)
+        if (parts.length < 2) return [{ name: path, path }]
+        const root = '\\\\' + parts[0] + '\\' + parts[1]
+        const rows = [{ name: parts[1], path: root }]
+        let acc = root
+        for (const part of parts.slice(2)) {
+          acc = acc.replace(/[\\/]+$/, '') + '\\' + part
+          rows.push({ name: part, path: acc })
+        }
+        return rows
+      }
+      const rows = []
+      let current = path
+      for (let depth = 0; depth < 64; depth += 1) {
+        if (/^[A-Za-z]:[\\/]?$/.test(current)) {
+          rows.unshift({ name: current.replace(/[\\/]/, ''), path: current.replace(/[\\/]?$/, '') + '\\' })
+          break
+        }
+        const parent = current.replace(/[\\/][^\\/]*$/, '')
+        if (!parent) {
+          rows.unshift({ name: current, path: current })
+          break
+        }
+        const name = current.slice(parent.length).replace(/^[\\/]+/, '')
+        rows.unshift({ name: name || parent, path: current })
+        current = parent
+        if (/^[A-Za-z]:$/.test(current)) {
+          rows.unshift({ name: current, path: current + '\\' })
+          break
+        }
+      }
+      return rows
+    }
+
+    /** Fold the current route shape (and the older one) into one listing. */
+    function normalizeListing(payload) {
+      const toEntry = (item) => {
+        const name = String((item && item.name) || '')
+        return {
+          name,
+          path: String((item && item.path) || ''),
+          hidden: Boolean(item && item.hidden) || /^[.$]/.test(name),
+          drive: /^[A-Za-z]:\\?$/.test(String((item && item.path) || '')),
+        }
+      }
+      const dirs = Array.isArray(payload.dirs) ? payload.dirs : []
+      const rawEntries = Array.isArray(payload.entries) ? payload.entries : dirs
+      const drives = (Array.isArray(payload.drives) ? payload.drives : []).map(toEntry)
+      const entries = rawEntries.map(toEntry)
+      const crumbs = Array.isArray(payload.crumbs) && payload.crumbs.length
+        ? payload.crumbs.map(toEntry)
+        : crumbsOfPath(payload.path)
+      return {
+        path: String(payload.path || ''),
+        home: String(payload.home || ''),
+        dirs: entries.length ? entries : drives,
+        drives,
+        crumbs,
+        special: (Array.isArray(payload.special) ? payload.special : []).map((item) => ({
+          id: String((item && item.id) || ''),
+          name: String((item && item.name) || ''),
+          path: String((item && item.path) || ''),
+        })).filter((item) => item.path),
+        truncated: Boolean(payload.truncated),
+        canCreate: Boolean(payload.caps && payload.caps.mkdir),
+        canRename: Boolean(payload.caps && (payload.caps.rename || payload.caps.mkdir)),
+      }
+    }
+
+    /** In-page directory browser: quick places, breadcrumbs, filter, keyboard. */
     function DirectoryPicker(props) {
       ensureWorkbenchStyle()
+      ensurePickerStyle()
       const open = Boolean(props && props.open)
+      const title = (props && props.title) || '选择目录'
       const [cwd, setCwd] = useState('')
-      const [data, setData] = useState(null)
+      const [listing, setListing] = useState(null)
       const [busy, setBusy] = useState(false)
       const [error, setError] = useState('')
+      const [notice, setNotice] = useState('')
       const [pathInput, setPathInput] = useState('')
-      const [hovered, setHovered] = useState('')
+      const [selected, setSelected] = useState('')
+      const [showHidden, setShowHidden] = useState(false)
+      const [query, setQuery] = useState('')
+      const [creating, setCreating] = useState(false)
+      const [newName, setNewName] = useState('')
+      const [renaming, setRenaming] = useState('')
+      const [renameValue, setRenameValue] = useState('')
+      const [tick, setTick] = useState(0)
+      const [recent, setRecent] = useState([])
+      const listRef = useRef(null)
+      const closeRef = useRef(null)
+      // Rename commits on blur too; keep one edit to one call.
+      const renameGuard = useRef('')
+      closeRef.current = props && typeof props.onClose === 'function' ? props.onClose : null
+
+      const readRecent = () => {
+        const stored = pluginPrefs.get().recentDirs
+        return Array.isArray(stored) ? stored.filter((item) => typeof item === 'string' && item).slice(0, 8) : []
+      }
+
       useEffect(() => {
-        if (!open) return undefined
-        const startPath = (props && props.startPath) || ''
-        setCwd(startPath)
-        setPathInput(startPath)
-        setData(null)
+        if (!open) return
+        const start = String((props && props.startPath) || '')
+        setCwd(start)
+        setPathInput(start)
+        setListing(null)
+        setSelected('')
+        setQuery('')
         setError('')
-        return undefined
+        setNotice('')
+        setCreating(false)
+        setNewName('')
+        setRenaming('')
+        setRenameValue('')
+        renameGuard.current = ''
+        setShowHidden(false)
+        setRecent(readRecent())
       }, [open])
+
       useEffect(() => {
         if (!open) return undefined
         let alive = true
+        const controller = typeof AbortController === 'function' ? new AbortController() : null
         setBusy(true)
         setError('')
-        fetch('/plugin/comfy-status/browse?path=' + encodeURIComponent(cwd), { cache: 'no-store' })
+        const params = new URLSearchParams()
+        if (cwd) params.set('path', cwd)
+        const query = params.toString()
+        fetch('/plugin/comfy-status/browse' + (query ? '?' + query : ''), {
+          cache: 'no-store',
+          signal: controller ? controller.signal : undefined,
+        })
           .then((res) => res.json())
           .then((payload) => {
             if (!alive) return
             if (!payload || !payload.ok) throw new Error((payload && payload.error) || '读取失败')
-            setData(payload)
-            if (payload.path) setPathInput(payload.path)
+            const next = normalizeListing(payload)
+            setListing(next)
+            setCwd(next.path)
+            setPathInput(next.path)
+            if (payload.redirected && payload.redirected.from) setNotice('这个路径不存在，已跳到最近存在的上级')
           })
           .catch((err) => {
-            if (!alive) return
-            setData(null)
+            if (!alive || (err && err.name === 'AbortError')) return
+            setListing(null)
             setError(String((err && err.message) || err))
           })
           .finally(() => {
@@ -335,240 +525,626 @@ window.__ModuleLoader__.load({
           })
         return () => {
           alive = false
+          if (controller) controller.abort()
         }
-      }, [open, cwd])
+      }, [open, cwd, tick])
+
       useEffect(() => {
         if (!open) return undefined
         const onKey = (event) => {
-          if (event.key === 'Escape') props.onClose()
+          if (event.key !== 'Escape') return
+          event.stopPropagation()
+          if (creating) return
+          if (renaming) {
+            setRenaming('')
+            setRenameValue('')
+            return
+          }
+          if (closeRef.current) closeRef.current()
         }
-        window.addEventListener('keydown', onKey)
-        return () => window.removeEventListener('keydown', onKey)
-      }, [open, props])
+        window.addEventListener('keydown', onKey, true)
+        const previous = document.body.style.overflow
+        document.body.style.overflow = 'hidden'
+        const timer = setTimeout(() => {
+          if (listRef.current && listRef.current.focus) listRef.current.focus()
+        }, 40)
+        return () => {
+          window.removeEventListener('keydown', onKey, true)
+          document.body.style.overflow = previous
+          clearTimeout(timer)
+        }
+      }, [open, creating, renaming])
+
+      useEffect(() => {
+        if (!open || !selected || !listRef.current) return
+        const row = listRef.current.querySelector('[data-on="1"]')
+        if (row && row.scrollIntoView) row.scrollIntoView({ block: 'nearest' })
+      }, [open, selected])
+
       if (!open) return null
-      const picks = data && Array.isArray(data.drives) ? data.drives : data && Array.isArray(data.dirs) ? data.dirs : []
+
+      const rows = listing ? listing.dirs : []
+      const lowered = query.trim().toLowerCase()
+      const shown = rows.filter((entry) => (showHidden || !entry.hidden) && (!lowered || entry.name.toLowerCase().includes(lowered)))
+      const hiddenCount = rows.filter((entry) => entry.hidden).length
+      const crumbs = listing ? listing.crumbs : []
+      const parentCrumb = crumbs.length > 1 ? crumbs[crumbs.length - 2] : null
+      // A selection filtered out of the list must not become the picked path.
+      const selectedEntry = shown.find((entry) => entry.path === selected)
+      const confirmPath = (selectedEntry && selectedEntry.path) || (listing ? listing.path : cwd)
+      const canCreate = Boolean(listing && listing.canCreate && cwd)
+      const canRename = Boolean(listing && listing.canRename && cwd)
+
+      const close = () => {
+        if (closeRef.current) closeRef.current()
+      }
       const go = (value) => {
         const next = String(value || '').trim()
-        if (next) setCwd(next)
+        if (!next) return
+        setSelected('')
+        setQuery('')
+        setNotice('')
+        setCwd(next)
       }
-      const btn = {
-        padding: '5px 12px',
-        borderRadius: 8,
-        border: '1px solid var(--dsw-alias-border-l2)',
-        background: 'var(--dsw-alias-bg-layer-1)',
-        color: 'var(--dsw-alias-label-primary)',
-        fontSize: 11,
-        fontFamily: 'inherit',
-        cursor: 'pointer',
+      const goRoot = () => {
+        setSelected('')
+        setQuery('')
+        setNotice('')
+        setCwd('')
+        setTick((value) => value + 1)
       }
-      return h(
-        'div',
-        {
-          style: {
-            position: 'fixed',
-            inset: 0,
-            zIndex: 1300,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            background: 'rgba(0, 0, 0, 0.42)',
-            backdropFilter: 'blur(2px)',
+      const confirm = () => {
+        if (!confirmPath) return
+        const stored = [confirmPath].concat(readRecent().filter((item) => item !== confirmPath)).slice(0, 8)
+        pluginPrefs.set('recentDirs', stored)
+        setRecent(stored)
+        if (props && typeof props.onPick === 'function') props.onPick(confirmPath)
+      }
+      const moveCursor = (delta) => {
+        if (!shown.length) return
+        const index = shown.findIndex((entry) => entry.path === selected)
+        const next = index < 0
+          ? (delta > 0 ? 0 : shown.length - 1)
+          : Math.max(0, Math.min(shown.length - 1, index + delta))
+        setSelected(shown[next].path)
+      }
+      const onListKeyDown = (event) => {
+        if (event.key === 'ArrowDown') {
+          event.preventDefault()
+          moveCursor(1)
+        } else if (event.key === 'ArrowUp') {
+          event.preventDefault()
+          moveCursor(-1)
+        } else if (event.key === 'Home') {
+          event.preventDefault()
+          if (shown.length) setSelected(shown[0].path)
+        } else if (event.key === 'End') {
+          event.preventDefault()
+          if (shown.length) setSelected(shown[shown.length - 1].path)
+        } else if (event.key === 'Enter') {
+          event.preventDefault()
+          if (selected) go(selected)
+        } else if (event.key === 'F2') {
+          event.preventDefault()
+          if (selectedEntry) startRename(selectedEntry)
+        } else if (event.key === 'Backspace') {
+          event.preventDefault()
+          if (parentCrumb) go(parentCrumb.path)
+        }
+      }
+      const createFolder = async () => {
+        const name = newName.trim()
+        const parent = cwd
+        if (!name || !parent || busy) return
+        setBusy(true)
+        setError('')
+        try {
+          const res = await fetch('/plugin/comfy-status/browse/mkdir', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: parent, name }),
+          })
+          const payload = await res.json().catch(() => null)
+          if (!payload || !payload.ok) throw new Error((payload && payload.error) || '新建文件夹失败')
+          setCreating(false)
+          setNewName('')
+          setSelected('')
+          setQuery('')
+          setNotice('已新建：' + name)
+          setTick((value) => value + 1)
+          setBusy(false)
+        } catch (err) {
+          setBusy(false)
+          setError(String((err && err.message) || err))
+        }
+      }
+      const startRename = (entry) => {
+        if (!entry || entry.drive || !canRename) return
+        renameGuard.current = ''
+        setSelected(entry.path)
+        setRenaming(entry.path)
+        setRenameValue(entry.name)
+      }
+      const cancelRename = () => {
+        setRenaming('')
+        setRenameValue('')
+      }
+      const commitRename = async () => {
+        const source = renaming
+        const name = renameValue.trim()
+        if (!source || renameGuard.current === source) return
+        const current = shown.find((entry) => entry.path === source)
+        if (!name || (current && current.name === name)) {
+          renameGuard.current = source
+          cancelRename()
+          return
+        }
+        renameGuard.current = source
+        setBusy(true)
+        setError('')
+        try {
+          const res = await fetch('/plugin/comfy-status/browse/rename', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ path: source, name }),
+          })
+          const payload = await res.json().catch(() => null)
+          if (!payload || !payload.ok) throw new Error((payload && payload.error) || '重命名失败')
+          cancelRename()
+          setSelected('')
+          setNotice('已重命名为：' + name)
+          setTick((value) => value + 1)
+        } catch (err) {
+          renameGuard.current = ''
+          cancelRename()
+          setError(String((err && err.message) || err))
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      const crumbNodes = []
+      const visibleCrumbs = crumbs.length > 5 ? [crumbs[0], null].concat(crumbs.slice(-2)) : crumbs
+      visibleCrumbs.forEach((crumb, index) => {
+        if (crumb === null) {
+          const jump = crumbs[crumbs.length - 3]
+          crumbNodes.push(
+            h('button', {
+              key: 'gap',
+              type: 'button',
+              className: 'dshComfyPickCrumb',
+              title: jump ? jump.path : '',
+              onClick: () => jump && go(jump.path),
+            }, '…'),
+          )
+          return
+        }
+        crumbNodes.push(
+          h('button', {
+            key: crumb.path + index,
+            type: 'button',
+            className: 'dshComfyPickCrumb',
+            'data-last': index === visibleCrumbs.length - 1 ? '1' : null,
+            title: crumb.path,
+            onClick: () => go(crumb.path),
+          }, crumb.name),
+        )
+        if (index < visibleCrumbs.length - 1) crumbNodes.push(h(Icon, { key: 's' + index, name: 'chevron-right', size: 11, style: { opacity: 0.45 } }))
+      })
+
+      const railNodes = []
+      const specials = listing ? listing.special : []
+      const recents = recent.filter((item) => !specials.some((special) => special.path === item))
+      if (specials.length || recents.length) {
+        railNodes.push(h('div', { key: 't1', className: 'dshComfyPickRailTitle' }, '快捷访问'))
+        specials.forEach((item) => {
+          railNodes.push(
+            h('button', {
+              key: 'sp' + item.path,
+              type: 'button',
+              className: 'dshComfyPickRailRow',
+              title: item.path,
+              onClick: () => go(item.path),
+            }, h(Icon, { name: item.id === 'home' ? 'home' : 'folder', size: 12 }), h('span', null, item.name)),
+          )
+        })
+        recents.forEach((item) => {
+          railNodes.push(
+            h('button', {
+              key: 'rc' + item,
+              type: 'button',
+              className: 'dshComfyPickRailRow',
+              title: item,
+              onClick: () => go(item),
+            }, h(Icon, { name: 'clock', size: 12 }), h('span', null, item.split(/[\\/]/).filter(Boolean).pop() || item)),
+          )
+        })
+      }
+      const drives = listing ? listing.drives : []
+      if (drives.length) {
+        railNodes.push(h('div', { key: 't2', className: 'dshComfyPickRailTitle' }, '驱动器'))
+        drives.forEach((drive) => {
+          railNodes.push(
+            h('button', {
+              key: 'dr' + drive.path,
+              type: 'button',
+              className: 'dshComfyPickRailRow',
+              title: drive.path,
+              onClick: () => go(drive.path),
+            }, h(Icon, { name: 'hard-drive', size: 12 }), h('span', null, drive.name)),
+          )
+        })
+      }
+
+      const rowNodes = shown.map((entry) => {
+        const editing = renaming === entry.path
+        return h('div', {
+          key: entry.path,
+          className: 'dshComfyPickRow',
+          'data-on': entry.path === selected ? '1' : null,
+          'data-hidden': entry.hidden ? '1' : null,
+          'data-editing': editing ? '1' : null,
+          role: 'option',
+          'aria-selected': entry.path === selected ? 'true' : 'false',
+          title: entry.path,
+          onClick: () => {
+            if (!editing) setSelected(entry.path)
           },
-          onClick: (event) => {
-            if (event.target === event.currentTarget) props.onClose()
+          onDoubleClick: () => {
+            if (!editing) go(entry.path)
           },
         },
-        h(
-          'div',
-          {
-            style: {
-              width: 620,
-              maxWidth: 'calc(100vw - 40px)',
-              maxHeight: '72vh',
-              display: 'flex',
-              flexDirection: 'column',
-              borderRadius: 16,
-              border: '1px solid var(--dsw-alias-border-l2)',
-              background: 'var(--dsw-alias-bg-base)',
-              boxShadow: '0 24px 70px rgba(0, 0, 0, 0.3)',
-              overflow: 'hidden',
-              animation: 'dshPageIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both',
-            },
-          },
-          h(
-            'div',
-            {
-              style: {
-                flex: 'none',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '12px 16px',
-                borderBottom: '1px solid var(--dsw-alias-border-l2)',
-              },
-            },
+          h(Icon, { name: entry.drive ? 'hard-drive' : 'folder', size: 14 }),
+          editing
+            ? h('input', {
+                className: 'dshComfyPickInput dshComfyPickRenameInput',
+                value: renameValue,
+                autoFocus: true,
+                spellCheck: false,
+                onClick: (event) => event.stopPropagation(),
+                onDoubleClick: (event) => event.stopPropagation(),
+                onChange: (event) => setRenameValue(event.target.value),
+                onKeyDown: (event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    commitRename()
+                  } else if (event.key === 'Escape') {
+                    event.preventDefault()
+                    event.stopPropagation()
+                    cancelRename()
+                  }
+                },
+                onBlur: () => {
+                  if (renaming) commitRename()
+                },
+              })
+            : h('span', { className: 'dshComfyPickName' }, entry.name),
+          editing || !canRename || entry.drive
+            ? null
+            : h('button', {
+                type: 'button',
+                className: 'dshComfyPickRowBtn',
+                title: '重命名（F2）',
+                onClick: (event) => {
+                  event.stopPropagation()
+                  startRename(entry)
+                },
+              }, h(Icon, { name: 'pencil', size: 11 })),
+        )
+      })
+
+      const emptyNode = h('div', { className: 'dshComfyPickEmpty' },
+        lowered
+          ? '没有匹配「' + query.trim() + '」的子文件夹'
+          : listing && listing.path
+            ? '这个文件夹里没有子文件夹，可以直接点「使用此目录」'
+            : '这里没有可列的驱动器')
+
+      return h('div', {
+        style: {
+          position: 'fixed',
+          inset: 0,
+          zIndex: 1300,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'center',
+          background: 'rgba(0,0,0,.42)',
+          backdropFilter: 'blur(2px)',
+        },
+        onClick: (event) => {
+          if (event.target === event.currentTarget) close()
+        },
+      },
+        h('div', {
+          className: 'dshComfyPick',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-label': title,
+          onClick: (event) => event.stopPropagation(),
+        },
+          h('div', { className: 'dshComfyPickHead' },
             h(Icon, { name: 'folder', size: 15 }),
-            h('span', { style: { fontSize: 13, fontWeight: 600 } }, (props && props.title) || '选择目录'),
+            h('span', { className: 'dshComfyPickTitle' }, title),
             h('span', { style: { flex: 1 } }),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: props.onClose,
-                title: '关闭（Esc）',
-                style: {
-                  width: 24,
-                  height: 24,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  padding: 0,
-                  borderRadius: '50%',
-                  border: 0,
-                  background: 'var(--dsw-alias-bg-layer-2)',
-                  color: 'var(--dsw-alias-label-secondary)',
-                  fontSize: 13,
-                  fontFamily: 'inherit',
-                  cursor: 'pointer',
-                },
-              },
-              '×',
-            ),
+            busy ? h('span', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, '读取中…') : null,
+            h('button', { type: 'button', className: 'dshComfyPickX', title: '关闭（Esc）', onClick: close }, '×'),
           ),
-          h(
-            'div',
-            {
-              style: {
-                flex: 'none',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '10px 16px',
-                borderBottom: '1px solid var(--dsw-alias-border-l1)',
-              },
-            },
-            h(
-              'button',
-              {
-                type: 'button',
-                style: btn,
-                onClick: () => data && data.parent && go(data.parent),
-                disabled: !(data && data.parent),
-              },
-              '上级',
-            ),
-            h('input', {
-              value: pathInput,
-              placeholder: '路径（回车跳转）',
-              onChange: (event) => setPathInput(event.target.value),
-              onKeyDown: (event) => {
-                if (event.key === 'Enter') go(pathInput)
-              },
-              style: {
-                flex: 1,
-                minWidth: 0,
-                padding: '5px 10px',
-                borderRadius: 8,
-                border: '1px solid var(--dsw-alias-border-l2)',
-                background: 'var(--dsw-alias-bg-layer-1)',
-                color: 'var(--dsw-alias-label-primary)',
-                fontSize: 11.5,
-                fontFamily: 'inherit',
-                outline: 'none',
-              },
-            }),
-          ),
-          h(
-            'div',
-            { style: { flex: 1, minHeight: 0, overflowY: 'auto', padding: 8 } },
-            busy
-              ? h('div', { style: { padding: 16, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '加载中…')
-              : error
-                ? h('div', { style: { padding: 16, fontSize: 11, color: 'var(--dsw-alias-state-error-primary)' } }, error)
-                : picks.length === 0
-                  ? h('div', { style: { padding: 16, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '没有子目录')
-                  : picks.map((entry) =>
-                      h(
-                        'button',
-                        {
-                          key: entry.path,
-                          type: 'button',
-                          onClick: () => go(entry.path),
-                          onMouseEnter: () => setHovered(entry.path),
-                          onMouseLeave: () => setHovered(''),
-                          style: {
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: 8,
-                            width: '100%',
-                            padding: '7px 10px',
-                            borderRadius: 8,
-                            border: 0,
-                            background: hovered === entry.path ? 'var(--dsw-alias-bg-layer-2)' : 'transparent',
-                            color: 'var(--dsw-alias-label-primary)',
-                            fontSize: 11.5,
-                            fontFamily: 'inherit',
-                            textAlign: 'left',
-                            cursor: 'pointer',
-                            transition: 'background .12s ease',
-                          },
-                        },
-                        h(Icon, { name: 'folder', size: 14 }),
-                        h(
-                          'span',
-                          { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
-                          entry.name,
-                        ),
-                      ),
-                    ),
-          ),
-          h(
-            'div',
-            {
-              style: {
-                flex: 'none',
-                display: 'flex',
-                alignItems: 'center',
-                gap: 8,
-                padding: '10px 16px',
-                borderTop: '1px solid var(--dsw-alias-border-l2)',
-                background: 'var(--dsw-alias-bg-layer-1)',
-              },
-            },
-            h(
-              'span',
-              {
-                title: cwd,
-                style: {
-                  flex: 1,
-                  minWidth: 0,
-                  fontSize: 10,
-                  color: 'var(--dsw-alias-label-secondary)',
-                  overflow: 'hidden',
-                  textOverflow: 'ellipsis',
-                  whiteSpace: 'nowrap',
-                },
-              },
-              cwd || '此电脑',
-            ),
-            h('button', { type: 'button', style: btn, onClick: props.onClose }, '取消'),
-            h(
-              'button',
-              {
-                type: 'button',
-                style: Object.assign({}, btn, {
-                  background: '#3b82f6',
-                  borderColor: '#3b82f6',
-                  color: '#ffffff',
-                  fontWeight: 600,
+          h('div', { className: 'dshComfyPickBody' },
+            railNodes.length ? h('div', { className: 'dshComfyPickRail' }, railNodes) : null,
+            h('div', { className: 'dshComfyPickMain' },
+              h('div', { className: 'dshComfyPickBar' },
+                h('button', {
+                  type: 'button',
+                  className: 'dshComfyPickBtn',
+                  disabled: !parentCrumb,
+                  title: '上级（Backspace）',
+                  onClick: () => parentCrumb && go(parentCrumb.path),
+                }, h(Icon, { name: 'arrow-up', size: 12 })),
+                h('div', { className: 'dshComfyPickCrumbs' },
+                  crumbs.length ? crumbNodes : h('span', { style: { fontSize: 10.5 } }, '此电脑'),
+                ),
+                h('button', {
+                  type: 'button',
+                  className: 'dshComfyPickBtn',
+                  title: '刷新',
+                  onClick: () => setTick((value) => value + 1),
+                }, h(Icon, { name: 'refresh', size: 12 })),
+              ),
+              busy ? h('div', { className: 'dshComfyPickRun' }) : null,
+              h('div', { className: 'dshComfyPickFilter' },
+                h('input', {
+                  className: 'dshComfyPickInput',
+                  value: pathInput,
+                  placeholder: '路径（回车跳转，支持直接粘贴）',
+                  spellCheck: false,
+                  onChange: (event) => setPathInput(event.target.value),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault()
+                      go(pathInput)
+                    }
+                  },
                 }),
-                onClick: () => props.onPick(cwd || (picks[0] && picks[0].path) || ''),
+              ),
+              h('div', { className: 'dshComfyPickFilter' },
+                h(Icon, { name: 'search', size: 12, style: { opacity: 0.6 } }),
+                h('input', {
+                  className: 'dshComfyPickInput',
+                  value: query,
+                  placeholder: '在当前文件夹里筛选',
+                  spellCheck: false,
+                  onChange: (event) => setQuery(event.target.value),
+                  onKeyDown: (event) => {
+                    if (event.key === 'Escape') {
+                      event.preventDefault()
+                      if (query) setQuery('')
+                    } else if (event.key === 'ArrowDown') {
+                      event.preventDefault()
+                      if (listRef.current) listRef.current.focus()
+                    }
+                  },
+                }),
+                hiddenCount
+                  ? h('button', {
+                      type: 'button',
+                      className: 'dshComfyPickBtn',
+                      title: showHidden ? '收起隐藏文件夹' : '显示隐藏文件夹',
+                      onClick: () => setShowHidden(!showHidden),
+                    }, showHidden ? '收起隐藏项' : '显示隐藏项 ' + hiddenCount)
+                  : null,
+              ),
+              notice ? h('div', { className: 'dshComfyPickNote' }, notice) : null,
+              error
+                ? h('div', { className: 'dshComfyPickNote', 'data-error': '1' },
+                    h('span', { style: { flex: 1, minWidth: 0 } }, error),
+                    h('button', { type: 'button', className: 'dshComfyPickBtn', onClick: () => setTick((value) => value + 1) }, '重试'),
+                    h('button', { type: 'button', className: 'dshComfyPickBtn', onClick: goRoot }, '回到此电脑'),
+                  )
+                : null,
+              h('div', {
+                ref: listRef,
+                className: 'dshComfyPickList',
+                'data-busy': busy ? '1' : null,
+                tabIndex: 0,
+                role: 'listbox',
+                'aria-label': '文件夹',
+                onKeyDown: onListKeyDown,
               },
-              '使用此目录',
+                rowNodes.length ? rowNodes : (busy || error ? null : emptyNode),
+              ),
+              listing && listing.truncated
+                ? h('div', { className: 'dshComfyPickNote' }, '这一层文件夹太多，只列出前 ' + listing.dirs.length + ' 项；用上面的筛选框缩小范围')
+                : null,
+              h('div', { className: 'dshComfyPickFoot' },
+                creating
+                  ? [
+                      h(Icon, { key: 'i', name: 'plus', size: 13 }),
+                      h('input', {
+                        key: 'n',
+                        autoFocus: true,
+                        className: 'dshComfyPickInput',
+                        value: newName,
+                        placeholder: '新文件夹名（回车创建，Esc 取消）',
+                        spellCheck: false,
+                        onChange: (event) => setNewName(event.target.value),
+                        onKeyDown: (event) => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault()
+                            createFolder()
+                          } else if (event.key === 'Escape') {
+                            event.preventDefault()
+                            event.stopPropagation()
+                            setCreating(false)
+                            setNewName('')
+                          }
+                        },
+                      }),
+                      h('button', { key: 'ok', type: 'button', className: 'dshComfyPickBtn', disabled: !newName.trim() || busy, onClick: createFolder }, '创建'),
+                      h('button', { key: 'no', type: 'button', className: 'dshComfyPickBtn', onClick: () => { setCreating(false); setNewName('') } }, '取消'),
+                    ]
+                  : [
+                      h('div', { key: 'w', className: 'dshComfyPickWhere', title: confirmPath },
+                        '将使用 ', h('b', null, confirmPath || '（先选一个文件夹）'),
+                      ),
+                      h('button', {
+                        key: 'new',
+                        type: 'button',
+                        className: 'dshComfyPickBtn',
+                        disabled: !canCreate,
+                        title: canCreate ? '在当前文件夹里新建文件夹' : '宿主还在跑旧版本：重启 DSH 后可用',
+                        onClick: () => { setCreating(true); setNewName('') },
+                      }, h(Icon, { name: 'plus', size: 12 }), '新建'),
+                      selectedEntry && canRename && !selectedEntry.drive
+                        ? h('button', {
+                            key: 'rn',
+                            type: 'button',
+                            className: 'dshComfyPickBtn',
+                            title: '重命名选中项（F2）',
+                            onClick: () => startRename(selectedEntry),
+                          }, '重命名')
+                        : null,
+                      h('button', { key: 'c', type: 'button', className: 'dshComfyPickBtn', onClick: close }, '取消'),
+                      h('button', {
+                        key: 'p',
+                        type: 'button',
+                        className: 'dshComfyPickBtn dshComfyPickBtnPrimary',
+                        disabled: !confirmPath || (Boolean(error) && !listing),
+                        onClick: confirm,
+                      }, '使用此目录'),
+                    ],
+              ),
             ),
           ),
         ),
       )
+    }
+
+
+    // ------------------------------------------------------ job clock + sizing
+
+    let jobStyleReady = false
+
+    /**
+     * One sheet for the shared "running" language: the job clock, the busy
+     * primary button (warm flow) and the size chips.
+     */
+    function ensureJobStyle() {
+      if (jobStyleReady) return
+      jobStyleReady = true
+      if (typeof document === 'undefined' || !document.head) return
+      const style = document.createElement('style')
+      style.dataset.dshComfyJob = '1'
+      style.textContent = [
+        '.dshComfyJobClock{display:inline-flex;align-items:center;gap:6px;min-width:0}',
+        '.dshComfyJobClockDot{width:7px;height:7px;border-radius:50%;flex:none;background:#ff5a5a;animation:dshComfyJobPulse 1.1s ease-in-out infinite}',
+        '.dshComfyJobClockText{font-size:10.5px;font-weight:600;color:#ff6b6b;white-space:nowrap}',
+        '.dshComfyJobClockTime{font-size:10px;color:rgba(255,107,107,.85);font-variant-numeric:tabular-nums;white-space:nowrap}',
+        '.dshComfyJobClock[data-tone="onButton"] .dshComfyJobClockDot{background:#fff}',
+        '.dshComfyJobClock[data-tone="onButton"] .dshComfyJobClockText{color:#fff;text-shadow:0 1px 2px rgba(0,0,0,.2)}',
+        '.dshComfyJobClock[data-tone="onButton"] .dshComfyJobClockTime{color:rgba(255,255,255,.94);text-shadow:0 1px 2px rgba(0,0,0,.2)}',
+        '.dshComfyChip{appearance:none;flex:none;padding:3px 8px;border-radius:6px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-secondary);font:inherit;font-size:10px;cursor:pointer;transition:background .12s ease,color .12s ease,border-color .12s ease}',
+        '.dshComfyChip:hover{background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-primary)}',
+        '.dshComfyChip[data-on="1"]{border-color:#3b82f6;background:rgba(59,130,246,.16);color:var(--dsw-alias-label-primary);font-weight:600}',
+        '.dshComfyGenBtn{position:relative;overflow:hidden;isolation:isolate;box-shadow:none;border:0}',
+        '.dshComfyGenBtn>*{position:relative;z-index:2}',
+        '.dshComfyGenBtn::before{content:"";position:absolute;inset:0;z-index:0;border-radius:inherit;background:linear-gradient(100deg,#ff4d4d,#ff8a3d 38%,#ffc078 52%,#ff8a3d 66%,#ff4d4d);background-size:200% 100%;opacity:0;transition:opacity .22s ease;pointer-events:none}',
+        '.dshComfyGenBtn::after{content:"";position:absolute;inset:0;z-index:1;border-radius:inherit;background:linear-gradient(100deg,transparent 38%,rgba(255,255,255,.26) 50%,transparent 62%);background-size:220% 100%;background-position:-70% 50%;opacity:0;transition:opacity .22s ease;pointer-events:none}',
+        '.dshComfyGenBtn:hover:not(:disabled){box-shadow:0 6px 18px rgba(59,130,246,.3)}',
+        '.dshComfyGenBtn:active:not(:disabled){box-shadow:0 2px 6px rgba(59,130,246,.22)}',
+        '.dshComfyGenBtn:focus{outline:none}',
+        '.dshComfyGenBtn:focus-visible{outline:none;box-shadow:inset 0 0 0 2px rgba(255,255,255,.72),0 2px 10px rgba(59,130,246,.28)}',
+        '.dshComfyGenBtn[data-busy="1"]{background:#ff6a3d;box-shadow:0 6px 18px rgba(255,106,61,.3)}',
+        '.dshComfyGenBtn[data-busy="1"]:focus-visible{box-shadow:inset 0 0 0 2px rgba(255,255,255,.8)}',
+        '.dshComfyGenBtn[data-busy="1"]::before{opacity:1;animation:dshComfyBusyFill 6s linear infinite}',
+        '.dshComfyGenBtn[data-busy="1"]::after{opacity:1;animation:dshComfyBusySweep 1.8s ease-in-out infinite}',
+        '@keyframes dshComfyBusyFill{from{background-position:0% 50%}to{background-position:100% 50%}}',
+        '@keyframes dshComfyBusySweep{0%{background-position:-70% 50%}100%{background-position:170% 50%}}',
+        '@media (prefers-reduced-motion:reduce){.dshComfyGenBtn[data-busy="1"]::before{animation:none;opacity:1;background-position:30% 50%}.dshComfyGenBtn[data-busy="1"]::after{animation:none;opacity:.45;background-position:50% 50%}.dshComfyJobClockDot{animation:none;opacity:.9}}',
+      ].join('')
+      document.head.appendChild(style)
+    }
+
+    /** Pulsing dot + label + elapsed seconds. Ticks on its own so panels do not re-render. */
+    function JobClock(props) {
+      const since = Number(props && props.since) || 0
+      const tone = (props && props.tone) || 'inline'
+      const [now, setNow] = useState(() => Date.now())
+      useEffect(() => {
+        if (!since) return undefined
+        setNow(Date.now())
+        const timer = setInterval(() => setNow(Date.now()), 1000)
+        return () => clearInterval(timer)
+      }, [since])
+      const seconds = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0
+      const detail = props && props.detail
+      return h('span', { className: 'dshComfyJobClock', 'data-tone': tone },
+        h('span', { className: 'dshComfyJobClockDot' }),
+        h('span', { className: 'dshComfyJobClockText' }, (props && props.label) || '正在生成'),
+        since ? h('span', { className: 'dshComfyJobClockTime' }, seconds + 's') : null,
+        detail ? h('span', { className: 'dshComfyJobClockTime' }, detail) : null,
+      )
+    }
+
+    /** Aspect presets for the online size editor; `free` keeps both sides independent. */
+    const SIZE_ASPECTS = [
+      ['free', '自由'],
+      ['1:1', '1:1'],
+      ['4:3', '4:3'],
+      ['3:2', '3:2'],
+      ['16:9', '16:9'],
+      ['21:9', '21:9'],
+      ['3:4', '3:4'],
+      ['2:3', '2:3'],
+      ['9:16', '9:16'],
+    ]
+    const SIZE_ASPECT_VALUES = {
+      '1:1': 1,
+      '4:3': 4 / 3,
+      '3:2': 3 / 2,
+      '16:9': 16 / 9,
+      '21:9': 21 / 9,
+      '3:4': 3 / 4,
+      '2:3': 2 / 3,
+      '9:16': 9 / 16,
+    }
+    const SIZE_MIN = 256
+    const SIZE_MAX = 4096
+
+    /** Every side is a multiple of 16 inside [256, 4096]. */
+    function snapSide(value) {
+      const number = Math.round(Number(value) / 16) * 16
+      if (!Number.isFinite(number) || number <= 0) return SIZE_MIN
+      return Math.min(SIZE_MAX, Math.max(SIZE_MIN, number))
+    }
+
+    /** Derive the partner side from the one just edited (`side` is 'w' or 'h'). */
+    function fitSide(width, height, aspect, side) {
+      const widthNumber = Number(width)
+      const heightNumber = Number(height)
+      if (!aspect) return { width: widthNumber, height: heightNumber }
+      if (side === 'w') return { width: widthNumber, height: snapSide(widthNumber / aspect) }
+      return { width: snapSide(heightNumber * aspect), height: heightNumber }
+    }
+
+    /** Pick a ratio: the longer side stays put so the picture keeps its scale. */
+    function sizeForAspect(width, height, aspect) {
+      const long = Math.max(snapSide(width), snapSide(height))
+      if (aspect >= 1) return { width: long, height: snapSide(long / aspect) }
+      return { width: snapSide(long * aspect), height: long }
+    }
+
+    /** Empty string when the pair is usable, otherwise the reason. */
+    function describeSize(width, height) {
+      if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+        return '自定义尺寸无效'
+      }
+      if (width % 16 !== 0 || height % 16 !== 0) return '宽和高都要是 16 的倍数'
+      if (width < SIZE_MIN || height < SIZE_MIN) return '宽和高都不能小于 ' + SIZE_MIN
+      if (width > SIZE_MAX || height > SIZE_MAX) return '宽和高都不能大于 ' + SIZE_MAX
+      const ratio = width / height
+      if (ratio < 1 / 3 || ratio > 3) return '宽高比需要在 1:3 到 3:1 之间'
+      return ''
     }
 
     /** Big "start ComfyUI" control with a folder-picker gear beside it. */
@@ -1027,6 +1603,43 @@ window.__ModuleLoader__.load({
         ['path', { d: 'M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z' }],
       ],
       'chevron-left': [['path', { d: 'm15 18-6-6 6-6' }]],
+      'arrow-up': [
+        ['path', { d: 'M12 19V5' }],
+        ['path', { d: 'm5 12 7-7 7 7' }],
+      ],
+      'chevron-right': [['path', { d: 'm9 18 6-6-6-6' }]],
+      plus: [
+        ['path', { d: 'M5 12h14' }],
+        ['path', { d: 'M12 5v14' }],
+      ],
+      search: [
+        ['circle', { cx: 11, cy: 11, r: 8 }],
+        ['path', { d: 'm21 21-4.3-4.3' }],
+      ],
+      home: [
+        ['path', { d: 'm3 9 9-7 9 7v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z' }],
+        ['path', { d: 'M9 22V12h6v10' }],
+      ],
+      clock: [
+        ['circle', { cx: 12, cy: 12, r: 10 }],
+        ['path', { d: 'M12 6v6l4 2' }],
+      ],
+      'hard-drive': [
+        ['path', { d: 'M22 12H2' }],
+        ['path', { d: 'M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z' }],
+        ['path', { d: 'M6 16h.01' }],
+        ['path', { d: 'M10 16h.01' }],
+      ],
+      refresh: [
+        ['path', { d: 'M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8' }],
+        ['path', { d: 'M21 3v5h-5' }],
+        ['path', { d: 'M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16' }],
+        ['path', { d: 'M8 16H3v5' }],
+      ],
+      pencil: [
+        ['path', { d: 'M21.174 6.812a1 1 0 0 0-3.986-3.987L3.842 16.174a2 2 0 0 0-.5.83l-1.321 4.352a.5.5 0 0 0 .623.622l4.353-1.32a2 2 0 0 0 .83-.497z' }],
+        ['path', { d: 'm15 5 4 4' }],
+      ],
       images: [
         ['path', { d: 'M18 22H4a2 2 0 0 1-2-2V6' }],
         ['path', { d: 'm22 13-1.296-1.296a2.41 2.41 0 0 0-3.408 0L11 18' }],
@@ -7793,7 +8406,20 @@ window.__ModuleLoader__.load({
           let left = alignRight ? rect.right - width : rect.left
           const maxLeft = Math.max(8, (window.innerWidth || 1280) - width - 8)
           left = Math.max(8, Math.min(left, maxLeft))
-          setCoords({ left, top: rect.bottom + 4, width })
+          // 下方空间不够时向上弹，高度压进可用区域（列表自己滚动）。
+          const viewport = window.innerHeight || 720
+          const spaceBelow = viewport - rect.bottom - 12
+          const spaceAbove = rect.top - 12
+          const flip = props.menuPlacement === 'up' || (spaceBelow < 200 && spaceAbove > spaceBelow)
+          const maxHeight = Math.max(160, Math.min(300, flip ? spaceAbove : spaceBelow))
+          setCoords({
+            left,
+            width,
+            maxHeight,
+            placement: flip ? 'up' : 'down',
+            top: flip ? undefined : rect.bottom + 4,
+            bottom: flip ? viewport - rect.top + 4 : undefined,
+          })
         }
         update()
         window.addEventListener('resize', update)
@@ -7802,7 +8428,7 @@ window.__ModuleLoader__.load({
           window.removeEventListener('resize', update)
           window.removeEventListener('scroll', update, true)
         }
-      }, [open, props.menuAlign, props.menuMinWidth])
+      }, [open, props.menuAlign, props.menuMinWidth, props.menuPlacement])
 
       const groups = Array.isArray(props.groups) ? props.groups : null
       const choices = groups ? groups.flatMap((group) => group.options || []) : props.options || []
@@ -7878,14 +8504,18 @@ window.__ModuleLoader__.load({
                 ref: menuRef,
                 style: Object.assign({}, DROPDOWN, menuSkin, {
                   position: 'fixed',
+                  zIndex: 1400,
                   top: coords.top,
+                  bottom: coords.bottom,
                   left: coords.left,
                   width: coords.width,
                   minWidth: coords.width,
+                  maxHeight: coords.maxHeight,
                   right: 'auto',
-                  animation: reducedMotion
-                    ? 'dshComfyOverlayIn 120ms ease both'
-                    : 'dshComfyDropIn 140ms cubic-bezier(0.23, 1, 0.32, 1) both',
+                  animation:
+                    reducedMotion || coords.placement === 'up'
+                      ? 'dshComfyOverlayIn 120ms ease both'
+                      : 'dshComfyDropIn 140ms cubic-bezier(0.23, 1, 0.32, 1) both',
                 }),
               },
               choices.length > 8
@@ -14513,8 +15143,33 @@ window.__ModuleLoader__.load({
     }
 
     /** Remotely generated images: OpenAI-compatible and MiniMax adapters. */
+    /** Online API job state, kept outside the panel so a view switch cannot lose it. */
+    const remoteJobStore = (() => {
+      let state = { busy: false, since: 0, progress: null, result: null, error: '', savedTick: 0 }
+      const listeners = new Set()
+      const notify = () => {
+        for (const listener of [...listeners]) listener()
+      }
+      return {
+        get: () => state,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        update(patch) {
+          state = Object.assign({}, state, patch)
+          notify()
+        },
+        saved() {
+          state = Object.assign({}, state, { savedTick: state.savedTick + 1 })
+          notify()
+        },
+      }
+    })()
+
     function OnlineImagePanel(props) {
       ensureWorkbenchStyle()
+      ensureJobStyle()
       const [provider, setProvider] = usePref('remoteProvider')
       const [mode, setMode] = usePref('remoteMode')
       // ---------------------------------------------------------------- 多端点配置
@@ -14644,9 +15299,55 @@ window.__ModuleLoader__.load({
       const [proxyVia, setProxyVia] = useState('')
       const [proxyOpen, setProxyOpen] = useState(false)
       const [proxyTest, setProxyTest] = useState(null)
-      const [customW, setCustomW] = useState('')
-      const [customH, setCustomH] = useState('')
-      const [sizeMode, setSizeMode] = useState('preset')
+      // 尺寸选择持久化：切页 / 重启后保持原样。
+      const [customW, setCustomW] = usePref('remoteSizeW')
+      const [customH, setCustomH] = usePref('remoteSizeH')
+      const [sizeMode, setSizeMode] = usePref('remoteSizeMode')
+      // 自定义尺寸的比例锁：'free' 时两条边各自独立（= 以前的行为）。
+      const [sizeAspect, setSizeAspect] = usePref('remoteSizeAspect')
+      const aspectValue = SIZE_ASPECT_VALUES[sizeAspect] || 0
+      const sizeIssue = sizeMode === 'custom' ? describeSize(Number(customW), Number(customH)) : ''
+      const editCustom = (side, raw) => {
+        if (side === 'w') {
+          setCustomW(raw)
+          const width = Number(raw)
+          if (!aspectValue || !Number.isFinite(width) || width <= 0) return
+          setCustomH(String(snapSide(width / aspectValue)))
+          return
+        }
+        setCustomH(raw)
+        const height = Number(raw)
+        if (!aspectValue || !Number.isFinite(height) || height <= 0) return
+        setCustomW(String(snapSide(height * aspectValue)))
+      }
+      // 失焦才归一：打字过程中不改写用户正在输入的那个框。
+      const settleCustom = (side) => {
+        const width = Number(customW)
+        const height = Number(customH)
+        if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) return
+        const fitted = fitSide(width, height, aspectValue, side)
+        setCustomW(String(snapSide(fitted.width)))
+        setCustomH(String(snapSide(fitted.height)))
+      }
+      const pickSizeAspect = (key) => {
+        setSizeAspect(key)
+        const aspect = SIZE_ASPECT_VALUES[key]
+        if (!aspect) return
+        const next = sizeForAspect(Number(customW) || 1024, Number(customH) || 1024, aspect)
+        setCustomW(String(next.width))
+        setCustomH(String(next.height))
+      }
+      const seedCustomSize = () => {
+        // 已经填过就不再覆盖。
+        if (String(customW || '').trim() && String(customH || '').trim()) return
+        const match = /^(\d+)x(\d+)$/.exec(String(size || ''))
+        if (!match) return
+        const seed = aspectValue
+          ? sizeForAspect(Number(match[1]), Number(match[2]), aspectValue)
+          : { width: snapSide(Number(match[1])), height: snapSide(Number(match[2])) }
+        setCustomW(String(seed.width))
+        setCustomH(String(seed.height))
+      }
       // 参考图可以多张（OpenAI /images/edits 的 image 是数组，GPT 图像模型最多 16 张）
       const [imageList, setImageList] = useState([])
       const imageData = imageList[0] || ''
@@ -14655,23 +15356,14 @@ window.__ModuleLoader__.load({
       // mask：同尺寸 PNG，透明处表示要修改的地方（inpainting）
       const [maskData, setMaskData] = useState('')
       const [maskPainterOpen, setMaskPainterOpen] = useState(false)
-      const [busy, setBusy] = useState(false)
-      // 流式中间图（gpt-image 的 partial_images）与已用秒数
-      const [remoteProgress, setRemoteProgress] = useState(null)
-      const [elapsed, setElapsed] = useState(0)
-      useEffect(() => {
-        if (!busy) {
-          setRemoteProgress(null)
-          setElapsed(0)
-          return undefined
-        }
-        const started = Date.now()
-        setElapsed(0)
-        const timer = setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000)
-        return () => clearInterval(timer)
-      }, [busy])
+      // 作业状态放在组件外：切页会卸载面板，结果要交给下一个实例。
+      const [job, setJob] = useState(() => remoteJobStore.get())
+      useEffect(() => remoteJobStore.subscribe(() => setJob(remoteJobStore.get())), [])
+      const busy = job.busy
+      const jobSince = job.since
+      const remoteProgress = job.progress
+      const result = job.result
       const [error, setError] = useState('')
-      const [result, setResult] = useState(null)
       const [aiBusy, setAiBusy] = useState(false)
       const [aiError, setAiError] = useState('')
       const [rulesOpen, setRulesOpen] = useState(false)
@@ -14724,7 +15416,7 @@ window.__ModuleLoader__.load({
       const [pickerOpen, setPickerOpen] = useState(false)
       const [savedFiles, setSavedFiles] = useState([])
       const [savedError, setSavedError] = useState('')
-      const [savedTick, setSavedTick] = useState(0)
+      const savedTick = job.savedTick
       // 端点与模型都归站点配置管；切换 provider 只清候选列表（两家命名空间不同）
       useEffect(() => {
         setModelOptions([])
@@ -15077,6 +15769,7 @@ window.__ModuleLoader__.load({
         }
       }
       const generate = async () => {
+        if (remoteJobStore.get().busy) return
         if (!String(endpoint).trim() || !String(apiKey).trim() || !String(prompt).trim()) {
           setError('需要端点、API Key 和 prompt')
           return
@@ -15089,24 +15782,15 @@ window.__ModuleLoader__.load({
         if (provider === 'openai' && sizeMode === 'custom') {
           const width = Number(customW)
           const height = Number(customH)
-          if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-            setError('自定义尺寸无效')
-            return
-          }
-          if (width % 16 !== 0 || height % 16 !== 0) {
-            setError('宽和高都要是 16 的倍数')
-            return
-          }
-          const ratio = width / height
-          if (ratio < 1 / 3 || ratio > 3) {
-            setError('宽高比需要在 1:3 到 3:1 之间')
+          const issue = describeSize(width, height)
+          if (issue) {
+            setError(issue)
             return
           }
           finalSize = width + 'x' + height
         }
-        setBusy(true)
         setError('')
-        setResult(null)
+        remoteJobStore.update({ busy: true, since: Date.now(), progress: null, result: null, error: '' })
         try {
           const res = await fetch('/plugin/comfy-canvas/remote-image', {
             method: 'POST',
@@ -15160,7 +15844,7 @@ window.__ModuleLoader__.load({
                   continue
                 }
                 if (event.type === 'partial' && event.b64) {
-                  setRemoteProgress({ index: Number(event.index) || 0, b64: event.b64 })
+                  remoteJobStore.update({ progress: { index: Number(event.index) || 0, b64: event.b64 } })
                 } else if (event.type === 'error') {
                   throw new Error(event.error || '请求失败')
                 } else if (event.type === 'done') {
@@ -15173,7 +15857,7 @@ window.__ModuleLoader__.load({
             data = await res.json().catch(() => null)
           }
           if (!data || !data.ok) throw new Error((data && data.error) || '请求失败')
-          setResult(data)
+          remoteJobStore.update({ result: data })
           const list = Array.isArray(data.b64List) ? data.b64List : data.b64 ? [data.b64] : []
           if (saveDir && list.length > 0) {
             let savedAny = false
@@ -15190,15 +15874,16 @@ window.__ModuleLoader__.load({
                 // Saving is best-effort; the preview still shows the images.
               }
             }
-            if (savedAny) setSavedTick((value) => value + 1)
+            if (savedAny) remoteJobStore.saved()
           }
           // 没保存目录时也要刷新一次：舞台读的是输出目录，新图落盘后要能立刻出现，
           // 列表按时间倒序，重排后第 0 张就是刚生成的那张。
-          if (!saveDir) setSavedTick((value) => value + 1)
+          if (!saveDir) remoteJobStore.saved()
         } catch (err) {
-          setError(String((err && err.message) || err))
+          // 失败也写进 store，回来能看到。
+          remoteJobStore.update({ error: String((err && err.message) || err) })
         } finally {
-          setBusy(false)
+          remoteJobStore.update({ busy: false, since: 0, progress: null })
         }
       }
       const field = {
@@ -15329,10 +16014,22 @@ window.__ModuleLoader__.load({
               display: 'flex',
               flexDirection: 'column',
               gap: 12,
-              overflowY: 'auto',
-              paddingRight: 2,
             },
           },
+          // 表单单独滚动，页脚留在外面：按钮的发光不能被滚动容器裁剪。
+          h(
+            'div',
+            {
+              style: {
+                flex: '1 1 auto',
+                minHeight: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 12,
+                overflowY: 'auto',
+                paddingRight: 2,
+              },
+            },
           h(
             'div',
             { style: { display: 'flex', alignItems: 'center', gap: 8 } },
@@ -15777,6 +16474,7 @@ window.__ModuleLoader__.load({
                     onPick: (value) => {
                       if (value === 'custom') {
                         setSizeMode('custom')
+                        seedCustomSize()
                       } else {
                         setSizeMode('preset')
                         setSize(value)
@@ -15789,26 +16487,64 @@ window.__ModuleLoader__.load({
                   sizeMode === 'custom'
                     ? h(
                         'div',
-                        { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-                        h('input', {
-                          type: 'number',
-                          value: customW,
-                          placeholder: '宽',
-                          style: Object.assign({}, field, { width: 84 }),
-                          onChange: (event) => setCustomW(event.target.value),
-                        }),
-                        h('span', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, '×'),
-                        h('input', {
-                          type: 'number',
-                          value: customH,
-                          placeholder: '高',
-                          style: Object.assign({}, field, { width: 84 }),
-                          onChange: (event) => setCustomH(event.target.value),
-                        }),
+                        { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
                         h(
-                          'span',
-                          { style: { fontSize: 9.5, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.4 } },
-                          '16 的倍数 · 1:3~3:1',
+                          'div',
+                          { style: { display: 'flex', flexWrap: 'wrap', gap: 4 } },
+                          SIZE_ASPECTS.map(([key, text]) =>
+                            h(
+                              'button',
+                              {
+                                key,
+                                type: 'button',
+                                className: 'dshComfyChip',
+                                'data-on': (sizeAspect || 'free') === key ? '1' : null,
+                                title: key === 'free' ? '宽高各自独立' : '锁定 ' + key + '：改一边，另一边自动跟着变',
+                                onClick: () => pickSizeAspect(key),
+                              },
+                              text,
+                            ),
+                          ),
+                        ),
+                        h(
+                          'div',
+                          { style: { display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 } },
+                          h('input', {
+                            type: 'number',
+                            min: SIZE_MIN,
+                            max: SIZE_MAX,
+                            step: 16,
+                            value: customW,
+                            placeholder: '宽',
+                            style: Object.assign({}, field, { width: 84 }),
+                            onChange: (event) => editCustom('w', event.target.value),
+                            onBlur: () => settleCustom('w'),
+                          }),
+                          h('span', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, '×'),
+                          h('input', {
+                            type: 'number',
+                            min: SIZE_MIN,
+                            max: SIZE_MAX,
+                            step: 16,
+                            value: customH,
+                            placeholder: '高',
+                            style: Object.assign({}, field, { width: 84 }),
+                            onChange: (event) => editCustom('h', event.target.value),
+                            onBlur: () => settleCustom('h'),
+                          }),
+                          h(
+                            'span',
+                            {
+                              style: {
+                                fontSize: 9.5,
+                                lineHeight: 1.4,
+                                color: sizeIssue
+                                  ? 'var(--dsw-alias-state-error-primary)'
+                                  : 'var(--dsw-alias-label-secondary)',
+                              },
+                            },
+                            sizeIssue || '16 的倍数 · ' + (aspectValue ? sizeAspect + ' 已锁定' : '1:3~3:1'),
+                          ),
                         ),
                       )
                     : null,
@@ -16124,6 +16860,7 @@ window.__ModuleLoader__.load({
               modelOptions.length > 0
                 ? h(Dropdown, {
                     title: '模型（' + modelOptions.length + ' 个可选）',
+                    menuPlacement: 'up',
                     placeholder: model || (provider === 'minimax' ? 'image-01' : '选择模型'),
                     value: model || '',
                     options: (modelOptions.indexOf(model) >= 0 ? modelOptions : [model, ...modelOptions])
@@ -16156,36 +16893,33 @@ window.__ModuleLoader__.load({
                 : null,
             ),
           ),
+          ),
           h(
             'button',
             {
               type: 'button',
               disabled: busy,
               onClick: generate,
+              className: 'dshComfyLift dshComfyGenBtn',
+              'data-busy': busy ? '1' : null,
               style: {
+                flex: 'none',
+                boxSizing: 'border-box',
                 padding: '10px 14px',
                 borderRadius: 10,
-                border: '1px solid #3b82f6',
                 background: '#3b82f6',
                 color: '#ffffff',
                 fontSize: 12,
                 fontWeight: 600,
                 fontFamily: 'inherit',
                 cursor: busy ? 'default' : 'pointer',
-                opacity: busy ? 0.7 : 1,
-                transition: 'transform .16s ease, box-shadow .16s ease',
-              },
-              onMouseEnter: (event) => {
-                if (busy) return
-                event.currentTarget.style.transform = 'translateY(-1px)'
-                event.currentTarget.style.boxShadow = '0 8px 22px rgba(59, 130, 246, 0.35)'
-              },
-              onMouseLeave: (event) => {
-                event.currentTarget.style.transform = 'none'
-                event.currentTarget.style.boxShadow = 'none'
+                outline: 'none',
+                '--dshComfyGlow': busy ? 'rgba(255, 106, 61, 0.42)' : 'rgba(59, 130, 246, 0.4)',
               },
             },
-            busy ? '生成中…' : '生成',
+            busy
+              ? h(JobClock, { since: jobSince, label: '生成中', tone: 'onButton' })
+              : '生成',
           ),
           h(
             'div',
@@ -16429,8 +17163,12 @@ window.__ModuleLoader__.load({
         }),
         h(PromptRulesDialog, { open: rulesOpen, onClose: () => setRulesOpen(false) }),
           h(PromptHistoryDialog, { open: historyOpen, onClose: () => setHistoryOpen(false) }),
-          error
-            ? h('div', { style: { fontSize: 10.5, color: 'var(--dsw-alias-state-error-primary)', lineHeight: 1.5 } }, error)
+          error || job.error
+            ? h(
+                'div',
+                { style: { fontSize: 10.5, color: 'var(--dsw-alias-state-error-primary)', lineHeight: 1.5 } },
+                error || job.error,
+              )
             : null,
         ),
         h(
@@ -16488,33 +17226,13 @@ window.__ModuleLoader__.load({
                           animation: 'dshComfyPanelIn 180ms cubic-bezier(.23, 1, .32, 1) both',
                         },
                       },
-                      h('span', {
-                        style: {
-                          width: 7,
-                          height: 7,
-                          borderRadius: '50%',
-                          flex: 'none',
-                          background: '#ff5a5a',
-                          animation: 'dshComfyJobPulse 1.1s ease-in-out infinite',
-                        },
+                      h(JobClock, {
+                        since: jobSince,
+                        label: '正在生成',
+                        detail: remoteProgress
+                          ? '中间图 ' + (remoteProgress.index + 1) + '/' + count
+                          : '等待第一张…',
                       }),
-                      h(
-                        'span',
-                        { style: { fontSize: 10.5, fontWeight: 600, color: '#ff6b6b', whiteSpace: 'nowrap' } },
-                        '正在生成',
-                      ),
-                      h(
-                        'span',
-                        {
-                          style: {
-                            fontSize: 10,
-                            color: 'var(--dsw-alias-label-secondary)',
-                            fontVariantNumeric: 'tabular-nums',
-                            whiteSpace: 'nowrap',
-                          },
-                        },
-                        elapsed + 's',
-                      ),
                       remoteProgress
                         ? h('img', {
                             src: 'data:image/png;base64,' + remoteProgress.b64,
@@ -16531,17 +17249,6 @@ window.__ModuleLoader__.load({
                             },
                           })
                         : null,
-                      remoteProgress
-                        ? h(
-                            'span',
-                            { style: { fontSize: 9.5, color: 'var(--dsw-alias-label-secondary)' } },
-                            '中间图 ' + (remoteProgress.index + 1),
-                          )
-                        : h(
-                            'span',
-                            { style: { fontSize: 9.5, color: 'var(--dsw-alias-label-secondary)' } },
-                            '等待第一张…',
-                          ),
                     )
                   : null,
                 h(ImageViewer, {
@@ -16568,7 +17275,13 @@ window.__ModuleLoader__.load({
                   },
                 },
                 h(Icon, { name: 'images', size: 34 }),
-                h('div', { style: { fontSize: 11.5 } }, busy ? '正在生成…' : saveDir ? '这个目录里还没有图' : '先在下方选择保存目录'),
+                busy
+                  ? h(JobClock, {
+                      since: jobSince,
+                      label: '正在生成',
+                      detail: remoteProgress ? '中间图 ' + (remoteProgress.index + 1) + '/' + count : '',
+                    })
+                  : h('div', { style: { fontSize: 11.5 } }, saveDir ? '这个目录里还没有图' : '先在下方选择保存目录'),
                 savedError
                   ? h(
                       'div',
@@ -16584,6 +17297,7 @@ window.__ModuleLoader__.load({
     /** Plain text-to-image for non-MOSS DiT models (UNETLoader + CLIPLoader + KSampler). */
     function LocalText2ImgPanel(props) {
       ensureWorkbenchStyle()
+      ensureJobStyle()
       const [prompt, setPrompt] = usePref('t2iPrompt')
       const [negative, setNegative] = usePref('t2iNegative')
       const [models, setModels] = usePref('t2iModels')
@@ -18198,23 +18912,30 @@ window.__ModuleLoader__.load({
                 type: 'button',
                 disabled: busy,
                 onClick: generate,
-                className: 'dshComfyLift',
+                className: 'dshComfyLift dshComfyGenBtn',
+                'data-busy': busy ? '1' : null,
                 style: {
+                  boxSizing: 'border-box',
                   width: '100%',
                   padding: '10px 14px',
                   borderRadius: 10,
-                  border: '1px solid #3b82f6',
                   background: '#3b82f6',
                   color: '#ffffff',
                   fontSize: 12,
                   fontWeight: 600,
                   fontFamily: 'inherit',
                   cursor: busy ? 'default' : 'pointer',
-                  opacity: busy ? 0.7 : 1,
-                  '--dshComfyGlow': 'rgba(59, 130, 246, 0.45)',
+                  outline: 'none',
+                  '--dshComfyGlow': busy ? 'rgba(255, 106, 61, 0.42)' : 'rgba(59, 130, 246, 0.45)',
                 },
               },
-              busy ? '生成中…' : '生成',
+              busy
+                ? h(JobClock, {
+                    since: busy && job && job.at ? job.at : 0,
+                    label: '生成中',
+                    tone: 'onButton',
+                  })
+                : '生成',
             ),
           ),
         ),

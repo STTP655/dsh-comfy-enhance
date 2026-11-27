@@ -11,8 +11,8 @@
  */
 
 import { apply as applyCanvasHost, sanitizeSaveSubdir } from './canvas-host.js'
-import { dirname, extname, join, relative, resolve } from 'node:path'
-import { readdir, stat, readFile, writeFile, mkdir } from 'node:fs/promises'
+import { dirname, extname, join, relative, resolve, sep } from 'node:path'
+import { readdir, stat, readFile, writeFile, mkdir, rename } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { spawn } from 'node:child_process'
 
@@ -1246,36 +1246,109 @@ function createHandler(baseUrl) {
       })
     }
 
-    // In-page directory browser: list drives (no path) or subfolders of a path.
+    // In-page directory browser: one level at a time, with breadcrumbs + mkdir.
     if (pathname === `${PREFIX}/browse`) {
       if (req.method !== 'GET' && req.method !== 'HEAD') return send(405, { ok: false, error: 'method not allowed' })
       try {
         const query = new URL(req.url || '/', 'http://localhost').searchParams
-        const requested = (query.get('path') || '').trim()
+        const requested = normalizeUserPath(query.get('path'))
+        const home = homedir()
+        const special = await specialDirectories()
+        const drives = await listDrives()
         if (!requested) {
-          const drives = []
-          for (const letter of 'CDEFGHIJKLMNOPQRSTUVWXYZ') {
-            try {
-              const info = await stat(`${letter}:\\`)
-              if (info.isDirectory()) drives.push({ name: letter + ':', path: `${letter}:\\` })
-            } catch {
-              // Missing drive letter.
-            }
+          return send(200, {
+            ok: true,
+            path: '',
+            home,
+            special,
+            drives,
+            caps: { mkdir: true, rename: true },
+            entries: drives,
+            crumbs: [],
+            truncated: false,
+          })
+        }
+        const asked = resolve(requested)
+        let target = asked
+        let listing = null
+        let failure = null
+        for (let depth = 0; depth < 40; depth += 1) {
+          try {
+            listing = await readDirectoryListing(target, MAX_BROWSE_ENTRIES)
+            break
+          } catch (error) {
+            failure = error
+            const missing = error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')
+            const parent = dirname(target)
+            if (!missing || parent === target) break
+            target = parent
           }
-          return send(200, { ok: true, path: '', drives })
         }
-        const resolved = resolve(requested)
-        const entries = await readdir(resolved, { withFileTypes: true })
-        const dirs = []
-        for (const entry of entries) {
-          if (!entry.isDirectory()) continue
-          if (entry.name.startsWith('.') || entry.name.startsWith('$')) continue
-          dirs.push({ name: entry.name, path: join(resolved, entry.name) })
+        if (!listing) {
+          return send(502, { ok: false, code: (failure && failure.code) || '', error: describeFsError(failure) })
         }
-        dirs.sort((left, right) => left.name.localeCompare(right.name, 'zh'))
-        return send(200, { ok: true, path: resolved, parent: dirname(resolved), dirs })
+        return send(200, {
+          ok: true,
+          path: target,
+          home,
+          special,
+          drives,
+          caps: { mkdir: true, rename: true },
+          redirected: target === asked ? null : { from: requested, to: target },
+          entries: listing.entries,
+          crumbs: crumbsOf(target),
+          truncated: listing.truncated,
+          total: listing.total,
+        })
       } catch (error) {
-        return send(502, { ok: false, error: String((error && error.message) || error) })
+        return send(502, { ok: false, code: (error && error.code) || '', error: describeFsError(error) })
+      }
+    }
+
+    // Create one child folder of an existing parent (the in-page "new folder").
+    if (pathname === `${PREFIX}/browse/mkdir`) {
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
+      try {
+        const body = await readJson(req)
+        const parentPath = normalizeUserPath(body && body.path)
+        const name = String((body && body.name) || '').trim()
+        if (!parentPath) return send(400, { ok: false, error: '没有指定父文件夹' })
+        const invalid = validateChildName(name)
+        if (invalid) return send(400, { ok: false, error: invalid })
+        const created = join(resolve(parentPath), name)
+        await mkdir(created)
+        return send(200, { ok: true, path: created })
+      } catch (error) {
+        if (error && error.code === 'EEXIST') return send(409, { ok: false, error: '这个文件夹已经存在' })
+        return send(502, { ok: false, code: (error && error.code) || '', error: describeFsError(error) })
+      }
+    }
+
+    // Rename one child folder in place (same parent, single segment).
+    if (pathname === `${PREFIX}/browse/rename`) {
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
+      try {
+        const body = await readJson(req)
+        const sourcePath = normalizeUserPath(body && body.path)
+        const name = String((body && body.name) || '').trim()
+        if (!sourcePath) return send(400, { ok: false, error: '没有指定要重命名的文件夹' })
+        const invalid = validateChildName(name)
+        if (invalid) return send(400, { ok: false, error: invalid })
+        const source = resolve(sourcePath)
+        const parent = dirname(source)
+        if (parent === source) return send(400, { ok: false, error: '不能重命名驱动器根目录' })
+        const info = await stat(source)
+        if (!info.isDirectory()) return send(400, { ok: false, error: '只能重命名文件夹' })
+        const destination = join(parent, name)
+        if (destination === source) return send(200, { ok: true, path: source })
+        await rename(source, destination)
+        return send(200, { ok: true, path: destination, from: source })
+      } catch (error) {
+        if (error && error.code === 'EEXIST') return send(409, { ok: false, error: '这个名字已经被占用了' })
+        if (error && (error.code === 'EPERM' || error.code === 'EBUSY')) {
+          return send(409, { ok: false, error: '这个文件夹正被占用，改不了名' })
+        }
+        return send(502, { ok: false, code: (error && error.code) || '', error: describeFsError(error) })
       }
     }
 
@@ -1317,6 +1390,133 @@ function createHandler(baseUrl) {
   }
 }
 
+
+const MAX_BROWSE_ENTRIES = 1000
+const SYSTEM_DIR_NAMES = new Set(['System Volume Information', 'Config.Msi', 'Recovery', 'MSOCache'])
+
+/** Explorer's "copy path" wraps the value in quotes; accept that and trailing separators. */
+function normalizeUserPath(value) {
+  let text = String(value || '').trim()
+  if (!text) return ''
+  if ((text.startsWith('"') && text.endsWith('"')) || (text.startsWith(String.fromCharCode(39)) && text.endsWith(String.fromCharCode(39)))) {
+    text = text.slice(1, -1).trim()
+  }
+  if (text === '~') return homedir()
+  if (text.startsWith('~' + sep)) return join(homedir(), text.slice(2))
+  return text
+}
+
+/** One Chinese sentence per filesystem error instead of a raw scandir dump. */
+function describeFsError(error) {
+  const code = (error && error.code) || ''
+  if (code === 'ENOENT') return '这个路径不存在（盘符可能已断开，或文件夹被改名、删除）'
+  if (code === 'EACCES' || code === 'EPERM') return '没有权限访问这个文件夹'
+  if (code === 'ENOTDIR') return '这个路径不是文件夹'
+  if (code === 'EBUSY' || code === 'ENODEV') return '这个设备正忙或未就绪'
+  return String((error && error.message) || error)
+}
+
+/** One child-folder name: single segment, no separators, no reserved characters. */
+function validateChildName(name) {
+  if (!name) return '名称不能是空的'
+  if (name === '.' || name === '..') return '名称不能是 . 或 ..'
+  if (name.includes('/') || name.includes(sep)) return '名称里不能有路径分隔符'
+  if (name.includes(':') || name.includes('*') || name.includes('?') || name.includes('"') || name.includes('<') || name.includes('>') || name.includes('|')) {
+    return '名称里不能有 : * ? " < > | 这些字符'
+  }
+  if (name.length > 120) return '名称太长了'
+  return ''
+}
+
+/** Root-to-target crumb chain; every crumb is a jump target. */
+function crumbsOf(dir) {
+  const chain = []
+  let current = resolve(dir)
+  for (let depth = 0; depth < 64; depth += 1) {
+    const parent = dirname(current)
+    if (parent === current) {
+      chain.unshift({ name: current, path: current })
+      break
+    }
+    let name = current.slice(parent.length)
+    while (name && (name[0] === '/' || name[0] === sep)) name = name.slice(1)
+    chain.unshift({ name, path: current })
+    current = parent
+  }
+  return chain
+}
+
+/** stat that gives up quickly: a dead mapped drive must not freeze the root screen. */
+async function statWithin(target, ms) {
+  let timer = null
+  const timeout = new Promise((resolveTimeout) => {
+    timer = setTimeout(() => resolveTimeout(null), ms)
+  })
+  const read = stat(target).catch(() => null)
+  const value = await Promise.race([read, timeout])
+  if (timer) clearTimeout(timer)
+  return value
+}
+
+const driveCache = { at: 0, rows: [] }
+
+async function listDrives() {
+  if (driveCache.rows.length && Date.now() - driveCache.at < 30000) return driveCache.rows
+  const letters = 'CDEFGHIJKLMNOPQRSTUVWXYZ'.split('')
+  const found = await Promise.all(letters.map(async (letter) => {
+    const target = letter + ':' + sep
+    const info = await statWithin(target, 900)
+    if (!info || !info.isDirectory()) return null
+    return { name: letter + ':', path: target, hidden: false }
+  }))
+  const rows = found.filter(Boolean)
+  driveCache.at = Date.now()
+  driveCache.rows = rows
+  return rows
+}
+
+/** Desktop/Downloads… only when they really exist (OneDrive moves them). */
+async function specialDirectories() {
+  const home = homedir()
+  const candidates = [
+    { id: 'home', name: '主目录', path: home },
+    { id: 'desktop', name: '桌面', path: join(home, 'Desktop') },
+    { id: 'downloads', name: '下载', path: join(home, 'Downloads') },
+    { id: 'documents', name: '文档', path: join(home, 'Documents') },
+    { id: 'pictures', name: '图片', path: join(home, 'Pictures') },
+  ]
+  const checked = await Promise.all(candidates.map(async (item) => {
+    const info = await statWithin(item.path, 900)
+    return info && info.isDirectory() ? item : null
+  }))
+  return checked.filter(Boolean)
+}
+
+/** One level of child directories: name-sorted, bounded, hidden flagged. */
+async function readDirectoryListing(dir, limit) {
+  const entries = await readdir(dir, { withFileTypes: true })
+  const rows = []
+  for (const entry of entries) {
+    let isDirectory = entry.isDirectory()
+    if (!isDirectory && entry.isSymbolicLink()) {
+      const info = await statWithin(join(dir, entry.name), 900)
+      isDirectory = Boolean(info && info.isDirectory())
+    }
+    if (!isDirectory) continue
+    const name = entry.name
+    rows.push({
+      name,
+      path: join(dir, name),
+      hidden: name[0] === '.' || name[0] === '$' || SYSTEM_DIR_NAMES.has(name),
+    })
+  }
+  rows.sort((left, right) => left.name.localeCompare(right.name, 'zh'))
+  return {
+    entries: rows.length > limit ? rows.slice(0, limit) : rows,
+    truncated: rows.length > limit,
+    total: rows.length,
+  }
+}
 
 /** 漫画草稿文件：agent 通过 comic_import 写入，工作台轮询后自动载入。 */
 function comicDraftPath() {
