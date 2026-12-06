@@ -962,7 +962,7 @@ async function loadPolishSkill() {
 async function runPolish(ctx, body, onEvent) {
   const emit = typeof onEvent === 'function' ? onEvent : () => {}
   const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : ''
-  const mode = body.mode === 'board' ? 'board' : 'single'
+  const mode = body.mode === 'board' || body.mode === 'all' ? body.mode : 'single'
   const targets = Array.isArray(body.targets) ? body.targets : []
   const summary = typeof body.summary === 'string' ? body.summary : ''
   const history = Array.isArray(body.history) ? body.history : []
@@ -988,7 +988,7 @@ async function runPolish(ctx, body, onEvent) {
     '- 如实输出润色结果，不添加与画面无关的评论或解释。',
     '- 保持画框的数量、编号和类型不变；不要编造新的画框，也不要删除画框。',
     '- 只输出要求的最终内容，不要附带前言、说明或建议。',
-    '- 单框模式只输出 JSON：{"text":"<润色后的描述>"}；整板模式只输出 JSON：{"items":[{"id":"<原 id>","text":"<润色后描述>"}]}。',
+    '- 单框模式只输出 JSON：{"text":"<润色后的描述>"}；整板模式只输出 JSON：{"items":[{"id":"<原 id>","text":"<润色后描述>"}]}；整板加整图模式只输出 JSON：{"summary":"<润色后的整图描述>","items":[{"id":"<原 id>","text":"<润色后描述>"}]}。',
     '- 不要输出标题、中英对照、多个版本或「如果你需要…」这类话。',
     '',
     skill,
@@ -1005,8 +1005,9 @@ async function runPolish(ctx, body, onEvent) {
     lines.push('')
   }
   lines.push('【本次润色要求】' + instruction)
-  if (mode === 'board') {
-    if (summary.trim()) lines.push('【整图描述】' + summary.trim())
+  if (mode === 'board' || mode === 'all') {
+    if (mode === 'all') lines.push('【整图描述（待润色）】' + (summary.trim() || '（空）'))
+    else if (summary.trim()) lines.push('【整图描述】' + summary.trim())
     lines.push('【画框列表】')
     targets.forEach((target, index) => {
       lines.push(
@@ -1020,7 +1021,11 @@ async function runPolish(ctx, body, onEvent) {
       )
     })
     lines.push('')
-    lines.push('请润色每个框的描述（保持 id 不变），只输出 JSON：{"items":[{"id":"<原 id>","text":"<润色后描述>"}]}')
+    lines.push(
+      mode === 'all'
+        ? '请同时润色整图描述和每个框的描述（保持 id 不变），只输出 JSON：{"summary":"<润色后的整图描述>","items":[{"id":"<原 id>","text":"<润色后描述>"}]}'
+        : '请润色每个框的描述（保持 id 不变），只输出 JSON：{"items":[{"id":"<原 id>","text":"<润色后描述>"}]}',
+    )
   } else {
     lines.push('【待润色描述】' + String(targets[0].text || ''))
   }
