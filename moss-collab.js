@@ -20,8 +20,10 @@ const REPAIR_TTL_MS = 120000
 const REPAIR_MAX_BYTES = 512 * 1024
 const REPAIR_MAX_PLANS = 4
 const REPAIR_MAX_TRIES = 5
-const MAX_WAIT_MS = 120000
-const WAIT_SCHEMA = { type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, description: '等成图传 120000；0 立即返回。超时只用原 generation.id 查进度，勿重提。' }
+const REPAIR_MAX_FIELDS = 16
+const GEOMETRY_KEYS = ['x', 'y', 'width', 'height', 'rotation']
+const MAX_WAIT_MS = 180000
+const WAIT_SCHEMA = { type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, description: `等成图传 ${MAX_WAIT_MS}；0 立即返回。超时只按原 generation.id 查，勿重提。` }
 const PATCH_SETTINGS = ['steps', 'cfg', 'seed', 'seedMode', 'sampler', 'scheduler', 'unet', 'clip', 'vae']
 const MAX_STAGE_BYTES = 64 * 1024 * 1024
 const STAGE_CACHE_DIR = join(homedir(), '.dsh', 'comfy-enhance', 'moss-agent-cache')
@@ -32,6 +34,7 @@ const READ_PARTS = [
   'prompt.summary',
   'prompt.negative',
   'prompt.boxes',
+  'prompt.geometry',
   'prompt.preset',
   'prompt.outline',
   'prompt.blocks',
@@ -150,7 +153,7 @@ export function createMossCollabBridge(options = {}) {
   function writable(instanceId) {
     return activeLive(now()) && active.canWrite && active.instanceId === instanceId
   }
-  function holdRepair(owner, args, issue, previous) {
+  function holdRepair(owner, args, issues, previous) {
     if (typeof owner !== 'string' || !owner || !writable(args.instanceId)) return null
     const expiresAt = previous?.expiresAt ?? now() + REPAIR_TTL_MS
     const remaining = previous ? previous.remaining - 1 : REPAIR_MAX_TRIES
@@ -161,17 +164,19 @@ export function createMossCollabBridge(options = {}) {
     const repairId = 'repair-' + randomUUID()
     const timer = setTimeout(() => forgetRepair(owner), expiresAt - now())
     timer.unref?.()
-    repairs.set(owner, { repairId, expiresAt, remaining, issue, json, timer, instanceId: args.instanceId })
+    repairs.set(owner, { repairId, expiresAt, remaining, issues, json, timer, instanceId: args.instanceId })
     return { repairId, expiresAt, remaining }
   }
-  function takeRepair(owner, id, path) {
+  function takeRepair(owner, id, paths) {
     const entry = repairs.get(owner)
     if (!entry || entry.repairId !== id || !id) throw codedError('REPAIR_UNAVAILABLE', '纠错计划不存在、已使用或已失效，请重新核对工作台。')
     if (!writable(entry.instanceId) || entry.expiresAt <= now()) {
       forgetRepair(owner)
       throw codedError('REPAIR_UNAVAILABLE', '纠错已过期或工作台已断开，请重新核对工作台。')
     }
-    if (path !== entry.issue.path) throw codedError('INVALID_REPAIR', '仅可修改本次回执 errors[0].path 指定的字段。')
+    if (paths.some(path => !entry.issues.some(issue => issue.path === path))) {
+      throw codedError('INVALID_REPAIR', '仅可修正本次 errors 列出的字段，未提交。')
+    }
     // Consume synchronously before dispatch, including on an uncertain ACK.
     forgetRepair(owner)
     return entry
@@ -460,44 +465,78 @@ export function createMossCollabBridge(options = {}) {
   return { poll, unregister, dispatch, dispose, holdRepair, takeRepair, forgetRepair }
 }
 
-function checkBox(box, index, updating, group = updating ? 'update' : 'add') {
+function checkBox(box, index, group, issues) {
   const label = group + '[' + index + ']'
+  const geometry = group === 'geometry'
+  const updating = group === 'update' || geometry
   // Only validator-selected fields can be corrected. Never parse caller paths,
   // and never let a correction retarget an index or change the operation.
   const invalid = (field, message, details = {}) => {
     const path = label + '.' + field
-    const error = codedError('INVALID_ARGS', path + ' ' + message)
-    error.boxIssue = { group, index, field, path, code: 'INVALID_BOX_FIELD', ...details }
-    throw error
+    if (!issues) throw codedError('INVALID_ARGS', path + ' ' + message)
+    issues.push({ group, index, field, path, code: 'INVALID_BOX_FIELD', message, ...details })
   }
   if (!isObject(box)) throw codedError('INVALID_ARGS', label + ' 必须是对象。')
-  const allowed = ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette', ...(updating ? ['index'] : [])]
+  const allowed = geometry ? ['index', ...GEOMETRY_KEYS] : ['kind', ...GEOMETRY_KEYS, 'desc', 'text', 'palette', ...(updating ? ['index'] : [])]
   const unknown = Object.keys(box).find(key => !allowed.includes(key))
   if (unknown !== undefined) {
-    const hint = /^[A-Za-z_][A-Za-z_0-9]{0,40}$/.test(unknown) ? ' ' + unknown : ''
-    throw codedError('INVALID_ARGS', label + ' 包含未知字段' + hint + '。仅 update 带 index，勿写辅助字段。')
+    const hint = /^[A-Za-z_][A-Za-z_0-9]{0,40}$/.test(unknown) ? '.' + unknown : ''
+    throw codedError('INVALID_ARGS', label + hint + ' 包含未知字段。仅允许 ' + allowed.join('/') + '。')
   }
   if (updating && (!Number.isSafeInteger(box.index) || box.index < 1)) throw codedError('INVALID_ARGS', label + '.index 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
-  if (box.kind !== 'object' && box.kind !== 'character' && box.kind !== 'text') invalid('kind', '只能是 object、character 或 text。')
-  for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
-    if (!Number.isSafeInteger(box[key])) invalid(key, '必须是整数（画布像素/角度）。')
+  const validKind = ['object', 'character', 'text'].includes(box.kind)
+  if (!geometry && !validKind) invalid('kind', '只能是 object、character 或 text。')
+  const coordinates = {}
+  for (const key of GEOMETRY_KEYS) {
+    if (geometry && !Object.hasOwn(box, key)) continue
+    const v = box[key]
+    const min = key === 'rotation' ? -360 : key === 'width' || key === 'height' ? 16 : 0
+    const max = key === 'rotation' ? 360 : 100000
+    if (!Number.isSafeInteger(v) || v < min || v > max) invalid(key, `必须是 ${min}–${max} 的整数。`)
+    coordinates[key] = v
   }
-  for (const key of ['x', 'y']) if (box[key] < 0 || box[key] > 100000) invalid(key, '必须在 0–100000 之间。')
-  for (const key of ['width', 'height']) if (box[key] < 16 || box[key] > 100000) invalid(key, '必须在 16–100000 像素之间。')
-  if (box.rotation < -360 || box.rotation > 360) invalid('rotation', '必须在 -360 到 360 度之间。')
+  if (geometry) {
+    if (!Object.keys(coordinates).length) throw codedError('INVALID_ARGS', label + ' 至少要提供一个几何字段。')
+    // Carry a sparse update inside the existing array. Old browsers reject
+    // its missing kind, rather than dropping geometry and writing other edits.
+    return { index: box.index, geometry: coordinates }
+  }
   for (const key of ['desc', 'text']) {
     if (typeof box[key] !== 'string' || box[key].length > 20000) invalid(key, '必须是最多 20000 字符的字符串。')
+    else if (key === 'text' && validKind && box.kind !== 'text' && box.text !== '') invalid('text', '非文字框必须为空字符串，描述放 desc。')
   }
-  if (box.kind !== 'text' && box.text !== '') invalid('text', '非文字框必须为空字符串，描述放 desc。')
   if (Array.isArray(box.palette) && box.palette.length > 5) {
     invalid('palette', '最多 5 项，请明确选择保留的颜色。', { code: 'TOO_MANY_COLORS', actual: box.palette.length, maximum: 5 })
-  }
-  if (!Array.isArray(box.palette) || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
+  } else if (!Array.isArray(box.palette) || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
     invalid('palette', '必须是最多 5 个字符串的数组，每项最多 100 字符。')
   }
-  const copy = { kind: box.kind, x: box.x, y: box.y, width: box.width, height: box.height, desc: box.desc, text: box.text, rotation: box.rotation, palette: [...box.palette] }
+  // Invalid candidates are never dispatched. Keep validating other fields
+  // without assuming malformed palette or coordinate values are iterable.
+  const copy = { kind: box.kind, ...coordinates, desc: box.desc, text: box.text, palette: Array.isArray(box.palette) ? [...box.palette] : [] }
   if (updating) copy.index = box.index
   return copy
+}
+
+function checkDelta(args, issues, normalize = box => box) {
+  for (const key of ['add', 'update', 'remove']) {
+    if (!Array.isArray(args[key])) throw codedError('INVALID_ARGS', key + ' 必须是数组；无操作时传 []。')
+    if (args[key].length > 50) throw codedError('INVALID_ARGS', key + ' 一次最多 50 项。')
+  }
+  const add = Array.from(args.add, (box, i) => checkBox(normalize(box, 'add'), i, 'add', issues))
+  const update = Array.from(args.update, (box, i) => checkBox(normalize(box, 'update'), i, 'update', issues))
+  const remove = Array.from(args.remove, (value, i) => {
+    if (!Number.isSafeInteger(value) || value < 1) throw codedError('INVALID_ARGS', 'remove[' + i + '] 必须是正整数（按原画框编号，从 1 开始）。')
+    return value
+  })
+  const occupied = new Set([...update.map(item => item.index), ...remove])
+  for (const [i, box] of (args.geometry || []).entries()) {
+    const item = checkBox(box, i, 'geometry', issues)
+    if (occupied.has(item.index)) throw codedError('INVALID_BOX', 'geometry[' + i + '] 与其他操作重复使用原索引 ' + item.index + '。')
+    occupied.add(item.index)
+    update.push(item)
+  }
+  if (!add.length && !update.length && !remove.length) throw codedError('INVALID_ARGS', '至少要提供一个画框操作。')
+  return { add, update, remove }
 }
 
 /** Validate the lightweight tool arguments before sending them to the browser. */
@@ -505,7 +544,9 @@ function checkBox(box, index, updating, group = updating ? 'update' : 'add') {
 // the browser will check the entire plan against one live revision before writing.
 function validateWorkspacePatch(args, ignoredFields = {}) {
   const { instanceId, expectedRevision, edits = [], add = [], update = [], remove = [], settings = [], settingsVersion = '' } = args
-  const { boxesMode = 'patch', boxes = [] } = args
+  const { boxesMode = 'patch', boxes = [], geometry = [] } = args
+  const issues = []
+  if (!Array.isArray(geometry) || geometry.length > 50) throw codedError('INVALID_ARGS', 'geometry 必须是最多 50 项的数组。')
   if (typeof instanceId !== 'string' || !instanceId || typeof expectedRevision !== 'string' || !expectedRevision || expectedRevision.length > 200) {
     throw codedError('INVALID_ARGS', '需要当前 instanceId 和 expectedRevision。')
   }
@@ -531,20 +572,18 @@ function validateWorkspacePatch(args, ignoredFields = {}) {
   if (!['patch', 'replace_all'].includes(boxesMode) || !Array.isArray(boxes)) {
     throw codedError('INVALID_ARGS', 'boxesMode 只能是 patch 或 replace_all，boxes 必须是数组。')
   }
-  const deltaCount = add.length + update.length + remove.length
+  const deltaCount = add.length + update.length + remove.length + geometry.length
   if (boxesMode === 'replace_all') {
     if (deltaCount || !boxes.length || boxes.length > 200) {
-      throw codedError('INVALID_ARGS', '整套换框须用 boxes 给出 1–200 个最终画框，add/update/remove 必须为空。')
+      throw codedError('INVALID_ARGS', '整套换框须用 boxes 给出 1–200 个最终画框，add/update/geometry/remove 必须为空。')
     }
     // Distinct wire shape: an older workbench cannot mistake a replacement
     // for an append, and no existing indices or synthetic removals are sent.
-    plan.boxes = { replaceAll: Array.from(boxes, (box, i) => checkBox(normalize(box, 'boxes'), i, false, 'boxes')) }
+    plan.boxes = { replaceAll: Array.from(boxes, (box, i) => checkBox(normalize(box, 'boxes'), i, 'boxes', issues)) }
   } else if (boxes.length) {
     throw codedError('INVALID_ARGS', '只有明确替换所有旧框时，才可传 boxes 并指定 boxesMode: "replace_all"。')
   } else if (deltaCount) {
-    const delta = validateAgentArgs('update_boxes', { instanceId, expectedRevision, remove,
-      add: add.map(box => normalize(box, 'add')), update: update.map(box => normalize(box, 'update')) })
-    plan.boxes = { add: delta.add, update: delta.update, remove: delta.remove }
+    plan.boxes = checkDelta({ add, update, remove, geometry }, issues, normalize)
   }
   if (settings.length) {
     const changes = {}
@@ -560,6 +599,11 @@ function validateWorkspacePatch(args, ignoredFields = {}) {
     }
     plan.changes = validateAgentArgs('update_settings', { instanceId, expectedVersion: settingsVersion, changes }).changes
     plan.settingsVersion = settingsVersion
+  }
+  if (issues.length) {
+    const error = codedError('INVALID_ARGS', issues[0].path + ' ' + issues[0].message)
+    error.boxIssues = issues
+    throw error
   }
   if (!plan.edits && !plan.boxes && !plan.changes) throw codedError('INVALID_ARGS', '至少要有一项修改。')
   return plan
@@ -594,7 +638,7 @@ export function validateAgentArgs(kind, args) {
     }
     const { boxIndices = [], known = [] } = args
     if (!Array.isArray(boxIndices) || boxIndices.length > 200 || boxIndices.some(i => !Number.isInteger(i) || i < 1 || i > 200)
-      || (boxIndices.length && !args.parts.some(p => ['prompt.boxes', 'prompts', 'all'].includes(p)))) {
+      || (boxIndices.length && !args.parts.some(p => ['prompt.boxes', 'prompt.geometry', 'prompts', 'all'].includes(p)))) {
       throw codedError('INVALID_ARGS', 'boxIndices 仅用于读取画框，传 1–200 的索引数组；[] 取全部。')
     }
     if (!Array.isArray(known) || known.length > 20 || known.some(tag => typeof tag !== 'string' || !/^[a-f0-9]{24}$/.test(tag))) {
@@ -722,26 +766,12 @@ export function validateAgentArgs(kind, args) {
     return clean
   }
   if (kind === 'update_boxes') {
-    if (args.boxesMode !== undefined || args.boxes !== undefined) throw codedError('INVALID_ARGS', '整套换框请用 moss_workbench_apply_patch。')
+    if (args.boxesMode !== undefined || args.boxes !== undefined || args.geometry !== undefined) throw codedError('INVALID_ARGS', '整套换框或仅改几何请用 moss_workbench_apply_patch。')
     if (typeof args.instanceId !== 'string' || !args.instanceId) throw codedError('INVALID_ARGS', 'update_boxes 需要 moss_workbench_read 返回的 instanceId。')
     if (typeof args.expectedRevision !== 'string' || !args.expectedRevision || args.expectedRevision.length > 200) {
       throw codedError('INVALID_ARGS', 'update_boxes 需要 expectedRevision；画框索引与坐标都以该 revision 的读取结果为准。')
     }
-    const arrays = {}
-    for (const key of ['add', 'update', 'remove']) {
-      if (!Array.isArray(args[key])) throw codedError('INVALID_ARGS', key + ' 必须是数组；无操作时传 []。')
-      if (args[key].length > 50) throw codedError('INVALID_ARGS', key + ' 一次最多 50 项。')
-      arrays[key] = args[key]
-    }
-    const add = arrays.add.map((box, index) => checkBox(box, index, false))
-    const update = arrays.update.map((box, index) => checkBox(box, index, true))
-    const remove = []
-    for (const [index, value] of arrays.remove.entries()) {
-      if (!Number.isSafeInteger(value) || value < 1) throw codedError('INVALID_ARGS', 'remove[' + index + '] 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
-      remove.push(value)
-    }
-    if (add.length + update.length + remove.length === 0) throw codedError('INVALID_ARGS', '至少要在 add/update/remove 中提供一个画框操作。')
-    return { instanceId: args.instanceId, expectedRevision: args.expectedRevision, add, update, remove }
+    return { instanceId: args.instanceId, expectedRevision: args.expectedRevision, ...checkDelta(args) }
   }
   if (kind === 'generate') {
     const mode = args.mode === undefined ? 'revision' : args.mode
@@ -751,7 +781,7 @@ export function validateAgentArgs(kind, args) {
     }
     const waitMs = args.waitMs === undefined ? 0 : args.waitMs
     if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) {
-      throw codedError('INVALID_ARGS', 'waitMs 必须是 0–120000 的整数，省略或 0 立即返回。')
+      throw codedError('INVALID_ARGS', `waitMs 必须是 0–${MAX_WAIT_MS} 的整数，省略或 0 立即返回。`)
     }
     if (mode === 'current') {
       if (args.instanceId !== undefined && (typeof args.instanceId !== 'string' || !args.instanceId)) {
@@ -786,7 +816,7 @@ export function validateAgentArgs(kind, args) {
     if (kind === 'generation_status') {
       const waitMs = args.waitMs === undefined ? 20000 : args.waitMs
       if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) {
-        throw codedError('INVALID_ARGS', 'waitMs 必须是 0–120000 的整数。')
+        throw codedError('INVALID_ARGS', `waitMs 必须是 0–${MAX_WAIT_MS} 的整数。`)
       }
       clean.waitMs = waitMs
     }
@@ -962,10 +992,11 @@ function pick(value, keys) {
 function projectRead(value, args) {
   const out = { ...value }
   const selected = new Set(args.boxIndices || [])
-  if (selected.size && Array.isArray(value['prompt.boxes'])) {
-    out.boxCount = value['prompt.boxes'].length
-    out['prompt.boxes'] = value['prompt.boxes'].filter(box => selected.has(box.index))
-    out.missingBoxIndices = [...selected].filter(i => !out['prompt.boxes'].some(box => box.index === i))
+  for (const part of ['prompt.boxes', 'prompt.geometry']) {
+    if (!selected.size || !Array.isArray(value[part])) continue
+    out.boxCount = value[part].length
+    out[part] = value[part].filter(box => selected.has(box.index))
+    out.missingBoxIndices = [...selected].filter(i => !out[part].some(box => box.index === i))
   }
   if (args.responseMode === 'full') return out
   delete out.boxesNote
@@ -981,7 +1012,7 @@ function projectRead(value, args) {
     // option changes or distinguish different queries and box selections.
     const tag = createHash('sha256').update(JSON.stringify([
       value.instanceId, value.workflowFile, value.loadGeneration, part,
-      part === 'prompt.boxes' ? [[...selected], out.boxCount] : null, raw,
+      part === 'prompt.boxes' || part === 'prompt.geometry' ? [[...selected], out.boxCount] : null, raw,
     ])).digest('hex').slice(0, 24)
     tags[part] = tag
     if (known.has(tag)) {
@@ -1099,13 +1130,16 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     try {
       clean = validateWorkspacePatch(args, ignoredFields)
     } catch (error) {
-      const issue = error?.boxIssue
-      if (!issue) throw error
-      const handle = bridge.holdRepair?.(owner, args, issue, previous)
-      const result = { ...structuredToolFailure(error), applied: false, errors: [issue] }
+      const issues = error?.boxIssues
+      if (!issues) throw error
+      const errors = issues.slice(0, REPAIR_MAX_FIELDS)
+      const handle = bridge.holdRepair?.(owner, args, errors, previous)
+      const result = { ...structuredToolFailure(error), applied: false, errors }
+      if (issues.length > errors.length) result.omittedErrors = issues.length - errors.length
       if (handle) {
         Object.assign(result, handle)
-        result.next = '仅用 moss_workbench_repair_patch 提交 repairId、原样 path 和该字段的新值 valueJson，不要重发整批。'
+        result.next = '用 moss_workbench_repair_patch 传 repairId 和' +
+          (errors.length > 1 ? ' fixes:[{path,valueJson}] 一次修多处' : '原样 path、valueJson') + '，勿重发整批。'
       }
       return result
     }
@@ -1114,24 +1148,42 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     return { ...result, capturedAt: Date.now(),
       ...(Object.keys(ignoredFields).length ? { normalized: { ignoredFields } } : {}) }
   }
-  const repair = async (args, exec) => {
-    if (!isObject(args) || Object.keys(args).some(key => !['repairId', 'path', 'valueJson', 'responseMode'].includes(key)) ||
-        typeof args.repairId !== 'string' || typeof args.path !== 'string' || typeof args.valueJson !== 'string' || args.valueJson.length > 120002) {
-      throw codedError('INVALID_REPAIR', '只可提供 repairId、path、valueJson 和可选 responseMode。')
+  const parseFix = fix => {
+    if (!isObject(fix) || Object.keys(fix).some(k => k !== 'path' && k !== 'valueJson') ||
+        typeof fix.path !== 'string' || !fix.path || typeof fix.valueJson !== 'string' || fix.valueJson.length > 120002) {
+      throw codedError('INVALID_REPAIR', '每处纠错只提供原样 path 和单个字段的 valueJson。')
     }
-    if (exec?.signal?.aborted) throw codedError('TOOL_CANCELLED', '工具调用已取消。')
     let value
-    try { value = JSON.parse(args.valueJson) } catch {
+    try { value = JSON.parse(fix.valueJson) } catch {
       throw codedError('INVALID_REPAIR', 'valueJson 必须是单个合法 JSON 值；未提交，可更正格式后沿用该 ID。')
     }
     if (!(typeof value === 'string' || Number.isSafeInteger(value) ||
         (Array.isArray(value) && value.every(item => typeof item === 'string')))) {
       throw codedError('INVALID_REPAIR', '仅可传入字符串、整数或颜色字符串数组。')
     }
-    const entry = bridge.takeRepair(exec?.agent?.id, args.repairId, args.path)
+    return { path: fix.path, value }
+  }
+  const repair = async (args, exec) => {
+    if (!isObject(args) || Object.keys(args).some(key => !['repairId', 'path', 'valueJson', 'fixes', 'responseMode'].includes(key)) ||
+        typeof args.repairId !== 'string' || (args.fixes !== undefined && !Array.isArray(args.fixes))) {
+      throw codedError('INVALID_REPAIR', '仅接受 repairId、单处 path/valueJson 或批量 fixes 及可选 responseMode。')
+    }
+    if (exec?.signal?.aborted) throw codedError('TOOL_CANCELLED', '工具调用已取消。')
+    const { path, valueJson, fixes = [] } = args
+    if (fixes.length > REPAIR_MAX_FIELDS || (fixes.length && [path, valueJson].some(v => v !== undefined && v !== ''))) {
+      throw codedError('INVALID_REPAIR', `一次最多 ${REPAIR_MAX_FIELDS} 处；不要混用 fixes 和单处修正。`)
+    }
+    const corrections = Array.from(fixes.length ? fixes : [{ path, valueJson }], parseFix)
+    const paths = corrections.map(item => item.path)
+    if (new Set(paths).size !== paths.length) throw codedError('INVALID_REPAIR', '同一路径只可修正一次。')
+    // Check every path before consuming the ticket. Only server-selected keys
+    // address the original plan; never evaluate or split a model-provided path.
+    const entry = bridge.takeRepair(exec?.agent?.id, args.repairId, paths)
     const original = JSON.parse(entry.json)
-    const { group, index, field } = entry.issue
-    original[group][index][field] = value
+    for (const fix of corrections) {
+      const { group, index, field } = entry.issues.find(issue => issue.path === fix.path)
+      original[group][index][field] = fix.value
+    }
     return merge(original, exec, entry)
   }
   const execFor = (kind) => async (args, exec) => {
@@ -1202,6 +1254,9 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
           capturedAt: Date.now(),
         }
       }
+    }
+    if (kind === 'read' && result?.ok === true && clean.parts.includes('prompt.geometry') && !Array.isArray(result['prompt.geometry'])) {
+      throw codedError('GEOMETRY_UNAVAILABLE', '当前页面未返回几何布局，并非空画板。请刷新工作台，或按需改读 prompt.boxes。')
     }
     if (kind === 'read' && result && result.stage) {
       result = { ...result, stage: await materializeStage(baseUrl, result.stage, cacheDir) }
@@ -1330,10 +1385,10 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
             minItems: 1,
             maxItems: 20,
             items: { type: 'string', enum: READ_PARTS },
-            description: '要读取的分区；只读需要的部分，长提示词优先先读 prompt.outline。',
+            description: '新卡重排先读 canvas、prompt.outline，按需加设置，不必取旧框。只看布局用 prompt.geometry。',
           },
           query: { type: 'string', description: '仅 prompt.search 使用：要查找的原文片段（大小写不敏感，最多返回 20 个命中及上下文）。' },
-          boxIndices: { type: 'array', maxItems: 200, items: { type: 'integer', minimum: 1, maximum: 200 }, description: 'prompt.boxes 按原索引取指定框，[] 取全部。' },
+          boxIndices: { type: 'array', maxItems: 200, items: { type: 'integer', minimum: 1, maximum: 200 }, description: 'prompt.boxes / prompt.geometry 的原索引，[] 取全部。' },
           known: { type: 'array', maxItems: 20, items: { type: 'string' }, description: '首次 []；compact 传之前保留的 tags 值，仅返回变化分区和 unchanged。' },
           blockKeys: {
             type: 'array',
@@ -1437,7 +1492,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_update_boxes',
-      '仅局部改框，需可读写。整套换框或还改正文、设置用 moss_workbench_apply_patch。按同版原索引操作，新增用 add，禁止越界。非文字框填 desc、text 留空。可撤销，不生图；完整框列表用 full。',
+      '可读写时增删或完整更新局部框。只动几何、整套换框或还改正文、设置用 moss_workbench_apply_patch。按同版原索引操作。非文字框填 desc、text 留空。可撤销，不生图。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1546,13 +1601,17 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const { instanceId, expectedRevision, add, update, remove } = props('update_boxes')
   definitions.push(make(
     'moss_workbench_apply_patch',
-    '可读写时，整套换框或多类修改首选本工具。先取版本，空操作填 []；仅 update 带 index，勿加辅助字段。LoRA、画布另改。冲突整批拒绝，可一次撤销，不生图。若有 repairId 用 moss_workbench_repair_patch；verified 后用新 revision。',
+    '可读写时，移框、整套换框或多类修改首选。先取版本，空操作填 []。LoRA、画布另改。冲突整批拒绝，可一次撤销，不生图。有 repairId 用 moss_workbench_repair_patch；verified 后用新 revision。',
     {
       type: 'object', additionalProperties: false, required: ['instanceId', 'expectedRevision'],
       properties: {
         instanceId, expectedRevision, edits: { ...props('edit_prompt').edits, minItems: 0 }, add, update, remove,
+        geometry: { type: 'array', maxItems: 50,
+          description: '仅改几何：index 从 1 起，只填变化的绝对值，如 {"index":5,"y":230}。不重写描述，不与 update/remove 重号。',
+          items: { type: 'object', additionalProperties: false, required: ['index'], minProperties: 2,
+            properties: Object.fromEntries(['index', ...GEOMETRY_KEYS].map(k => [k, update.items.properties[k]])) } },
         boxesMode: { type: 'string', enum: ['patch', 'replace_all'], default: 'patch',
-          description: '默认 patch 局部增删改。仅明确重做全部布局时用 replace_all，未列旧框将移除，add/update/remove 须空。' },
+          description: '默认 patch 局部增删改。明确整套重做才用 replace_all，未列旧框将移除，add/update/geometry/remove 须空。' },
         boxes: { type: 'array', maxItems: 200, items: add.items,
           description: '整套替换：按最终顺序给出全部 1–200 框，不带 index；非文字框 text 留空。局部改传 []。' },
         settingsVersion: { type: 'string', description: '改全局设置才填 settings.generation.version 或可复用的 workspace.settingsVersion；否则留空。' },
@@ -1567,15 +1626,19 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     },
     (args, exec) => merge(args, exec),
   ))
+  const fixProps = {
+    path: { type: 'string', description: '照抄 errors 中的 path。' },
+    valueJson: { type: 'string', maxLength: 120002, description: '单字段 JSON 字符串，如 ["#112233"]、120 或 "文字"。' },
+  }
   definitions.push(make(
     'moss_workbench_repair_patch',
-    '仅纠正未提交的合并请求中报错的一个画框字段。沿用原版本，整批重验并写入，不生图。仅此会话最近一份，2 分钟内最多 5 次；只用最新回执，失效或结果不明先重读。',
+    '只修本会话最新未提交合并请求的报错字段。沿用原版本，整批重验并写入，不生图。2 分钟内最多 5 次；失效或结果不明先重读。',
     {
-      type: 'object', additionalProperties: false, required: ['repairId', 'path', 'valueJson'],
+      type: 'object', additionalProperties: false, required: ['repairId'],
       properties: {
-        repairId: { type: 'string', description: '失败回执的 repairId。' },
-        path: { type: 'string', description: '照抄 errors[0].path，不自行换算索引。' },
-        valueJson: { type: 'string', maxLength: 120002, description: '单字段 JSON 字符串，例如 ["#112233","#445566"]、120 或 "文字"；颜色最多 5 项。' },
+        repairId: { type: 'string', description: '最新失败回执的 repairId。' }, ...fixProps,
+        fixes: { type: 'array', maxItems: REPAIR_MAX_FIELDS, description: '多处一起修，顶层 path/valueJson 留空。单处可沿用顶层两项。',
+          items: { type: 'object', required: ['path', 'valueJson'], additionalProperties: false, properties: fixProps } },
       },
     },
     repair,

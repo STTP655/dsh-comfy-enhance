@@ -238,7 +238,7 @@ test('timeout, immediate mode, invalid bounds and cancellation do not resubmit',
   assert.equal(timeout.generation.id, generation.id)
   const query = { instanceId: 'desk', generationId: generation.id, waitMs: 0 }
   assert.equal((await tools.generation_status.execute(query)).generation.id, generation.id)
-  assert.equal((await tools.generate.execute({ ...generate, waitMs: 120001 })).error.code, 'INVALID_ARGS')
+  assert.equal((await tools.generate.execute({ ...generate, waitMs: 180001 })).error.code, 'INVALID_ARGS')
   const abort = new AbortController()
   const pending = tools.generation_status.execute({ ...query, waitMs: 120000 }, { signal: abort.signal })
   abort.abort()
@@ -1037,4 +1037,352 @@ test('repair: abort before delivery does not issue another ticket or leak a comm
   await assert.rejects(pending, { code: 'TOOL_CANCELLED' })
   assert.equal((await call('repair_patch', args)).error.code, 'REPAIR_UNAVAILABLE')
   assert.deepEqual(bridge.poll(beat).commands, [])
+})
+
+// Replay the five observed durations with a fake clock, no ComfyUI or I/O.
+function slowJob(t, duration) {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  const calls = []
+  const tools = registry(async (kind, args) => {
+    calls.push(kind)
+    if (kind === 'generate') return { ok: true, generation }
+    assert.equal(kind, 'generation_status')
+    assert.equal(args.generationId, generation.id)
+    assert.equal(args.instanceId, generation.instanceId)
+    if (Date.now() - 1000 < duration) return { ok: true, generation }
+    return { ok: true, workspace: { reusable: true, revision: 'new' }, generation: {
+      ...generation, status: 'done', output: { imagePath: 'cached.png', filename: 'mock.png' } } }
+  })
+  async function advance(ms) {
+    for (let i = 0; i < ms; i += 400) {
+      await new Promise(resolve => setImmediate(resolve))
+      t.mock.timers.tick(Math.min(ms - i, 400))
+    }
+  }
+  return { tools, calls, advance }
+}
+for (const [i, duration] of [127360, 131613, 131890, 127506, 125331].entries()) {
+  test('180s window returns a finished job in the same tool call: ' + duration, async t => {
+    const { tools, advance, calls } = slowJob(t, duration)
+    const tool = i % 2 ? tools.generate_current : tools.generate
+    const args = i % 2 ? { requestId: 'current-123', waitMs: 180000 } : { ...generate, waitMs: 180000 }
+    const pending = tool.execute(args)
+    await advance(134000)
+    const raw = await pending
+    assert.equal(raw.generation?.status, 'done', JSON.stringify(raw))
+    assert(!raw.waitTimedOut)
+    assert(raw.timingBreakdown.waitMs >= duration && raw.timingBreakdown.waitMs < duration + 1200)
+    const ack = render(tool, args, raw)
+    assert.equal(ack.workspace.revision, 'new')
+    assert.equal(ack.generation.output.imagePath, 'cached.png')
+    assert.equal(calls.filter(k => k === 'generate').length, 1)
+  })
+}
+test('180s window: same limits, 120s processing allowance, no bad submissions', async t => {
+  const { tools, calls } = slowJob(t, 200000)
+  for (const name of ['generate', 'generate_current', 'generation_status']) {
+    const tool = tools[name]
+    assert.equal(tool.parameters.properties.waitMs.maximum, 180000)
+    assert.equal(tool.timeoutMs, 300000)
+    for (const waitMs of [-1, 180001, 120000.5, '180000']) {
+      const args = name === 'generation_status' ? { instanceId: 'desk', generationId: generation.id } : generate
+      const ack = await tool.execute({ ...args, waitMs })
+      assert.equal(ack.error?.code, 'INVALID_ARGS')
+      assert.match(ack.error.message, /180000/)
+    }
+  }
+  assert.equal(calls.length, 0)
+})
+test('180s window: longer job times out once; follow only the original task', async t => {
+  const { tools, advance, calls } = slowJob(t, 185000)
+  const pending = tools.generate.execute({ ...generate, waitMs: 180000 })
+  await advance(180000)
+  const ack = await pending
+  assert(ack.waitTimedOut)
+  assert.equal(ack.timingBreakdown.waitMs, 180000)
+  const status = tools.generation_status.execute({ instanceId: 'desk', generationId: ack.generation.id, waitMs: 180000 })
+  await advance(7200)
+  assert.equal((await status).generation.status, 'done')
+  assert.equal(calls.filter(k => k === 'generate').length, 1)
+})
+test('180s window: cancellation beyond 120s stops polling, never cancels the job or requeues', async t => {
+  const { tools, advance, calls } = slowJob(t, 170000)
+  const abort = new AbortController()
+  const pending = tools.generate.execute({ ...generate, waitMs: 180000 }, { signal: abort.signal })
+  await advance(130000)
+  abort.abort()
+  await assert.rejects(pending, { code: 'TOOL_CANCELLED' })
+  const n = calls.length
+  await advance(10000)
+  assert.equal(calls.length, n)
+  assert.equal(calls.filter(k => k !== 'generation_status').length, 1)
+})
+
+function moveArgs(b, geometry) {
+  return { instanceId: 'desk', expectedRevision: b.state.revision, geometry }
+}
+test('geometry contract is sparse, original-indexed, and limited to the merge tool', async () => {
+  const { tools } = board()
+  const p = tools.apply_patch.parameters.properties.geometry
+  assert.deepEqual(p.items.required, ['index'])
+  assert.deepEqual(Object.keys(p.items.properties), ['index','x','y','width','height','rotation'])
+  assert.equal(p.items.additionalProperties, false)
+  assert.equal(p.maxItems, 50)
+  assert.equal(tools.update_boxes.parameters.properties.geometry, undefined)
+  assert(tools.read.parameters.properties.parts.items.enum.includes('prompt.geometry'))
+  const args = { ...moveArgs(board(), [{ index: 1, y: 90 }]), add: [box], update: [], remove: [] }
+  assert.equal((await tools.update_boxes.execute(args)).error.code, 'INVALID_ARGS')
+})
+
+test('geometry reads omit text and metadata even in full; tags respect slices and original indices', async () => {
+  const b = withFrames(24)
+  const args = { parts: ['canvas','prompt.geometry'], boxIndices: [2,12,25] }
+  const first = await b.invoke('read', args)
+  assert.deepEqual(first['prompt.geometry'].map(v => v.index), [2,12])
+  assert.deepEqual(first.missingBoxIndices, [25])
+  assert.equal(first.boxCount, 24)
+  for (const mode of ['compact','full']) {
+    const data = await b.invoke('read', { ...args, responseMode: mode })
+    assert.equal(data['prompt.boxes'], undefined)
+    assert.deepEqual(data['prompt.geometry'][0], { index: 2, kind: 'object', x: 10, y: 70, width: 90, height: 100, rotation: 0 })
+    assert(!JSON.stringify(data).includes('水彩笔触'))
+  }
+  const known = [first.tags['prompt.geometry']]
+  const second = await b.invoke('read', { ...args, known })
+  assert.deepEqual(second.unchanged, ['prompt.geometry'])
+  const other = await b.invoke('read', { ...args, boxIndices: [1], known })
+  assert.equal(other['prompt.geometry'][0].index, 1)
+  const moved = await b.invoke('apply_patch', moveArgs(b, [{ index: 2, y: 333 }]))
+  assert(moved.verified)
+  const changed = await b.invoke('read', { ...args, known, parts: ['prompt.boxes','prompt.geometry'] })
+  assert.equal(changed['prompt.geometry'][0].y, 333)
+  assert.equal(changed['prompt.boxes'][0].y, 333)
+  assert.notEqual(changed.tags['prompt.geometry'], known[0])
+})
+
+test('geometry: mixed sparse and full edits inherit exact fields before removal, persist once, undo once', async () => {
+  const b = withFrames(24)
+  b.state.boxes[1].metadata = { type: 'text', text: '保留原文', desc: '注释', palette: ['  #112233  '], extra: { nested: [3] } }
+  b.state.boxes[4].metadata = { type: 'obj', character: true, desc: '复杂的原描述'.repeat(900), privateFlag: true }
+  b.state.boxes[4].rotation = 57
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  const plan = await prepare(b), before = structuredClone(b.state)
+  plan.geometry = [{ index: 2, x: 0, y: 1676 }, { index: 5, width: 16, height: 30, rotation: 0 }]
+  const ack = await b.invoke('apply_patch', plan)
+  assert(ack.verified && ack.verification.allPassed && ack.persistence.draftSaved && ack.persistence.persisted)
+  assert.equal(ack.summary.geometryUpdated, 2)
+  assert.equal(ack.summary.updated, 3)
+  assert.equal(ack.boxCount, 24)
+  assert.deepEqual(structuredClone(b.state.boxes[0]), { ...before.boxes[1], x: 0, y: 1676 })
+  assert.equal(b.state.boxes[1].metadata.desc, '花')
+  assert.deepEqual(structuredClone(b.state.boxes[3]), { ...before.boxes[4], width: 16, height: 30, rotation: 0 })
+  assert.equal(b.state.boxes.at(-1).metadata.desc, '花')
+  assert(!JSON.stringify(ack).includes('原描述'))
+  assert.equal(b.undo.length, 1)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+test('geometry: 50 boxes can move together without sending a single description or overwriting metadata', async () => {
+  const b = withFrames(50)
+  const args = moveArgs(b, b.state.boxes.map((_, i) => ({ index: i + 1, y: 700 + i })))
+  const before = structuredClone(b.state)
+  const ack = await b.invoke('apply_patch', args)
+  assert.equal(ack.summary.geometryUpdated, 50)
+  assert.deepEqual(structuredClone(b.state.boxes), before.boxes.map((item, i) => ({ ...item, y: 700 + i })))
+  assert.equal((await b.invoke('apply_patch', args)).error.code, 'STALE_REVISION')
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+for (const [label, geometry, code = 'INVALID_ARGS'] of [
+  ['wrong type', null], ['too many', Array(51).fill({ index: 2, x: 1 })], ['missing target', [{ y: 9 }]],
+  ['no fields', [{ index: 2 }]], ['zero index', [{ index: 0, y: 2 }]], ['not an object', [false]],
+  ['non-integer', [{ index: 2, rotation: 0.2 }]], ['implicit cast', [{ index: 2, x: '0' }]],
+  ['negative', [{ index: 2, y: -1 }]], ['too narrow', [{ index: 2, width: 15 }]],
+  ['too much rotation', [{ index: 2, rotation: 361 }]], ['field injection', [{ index: 2, y: 8, desc: '' }]],
+  ['no normalized extras', [{ index: 2, x: 10, x_note: '' }]],
+  ['duplicate index', [{ index: 2, x: 8 }, { index: 2, y: 8 }], 'INVALID_BOX'],
+  ['also removed', [{ index: 1, y: 8 }], 'INVALID_BOX'], ['also replaced', [{ index: 3, x: 11 }], 'INVALID_BOX'],
+  ['cannot edit a new addition', [{ index: 13, x: 11 }], 'INVALID_BOX_INDEX'],
+  ['inherited width crosses canvas', [{ index: 2, x: 1095 }], 'BOX_OUT_OF_BOUNDS'],
+  ['inherited y crosses canvas', [{ index: 2, height: 1707 }], 'BOX_OUT_OF_BOUNDS'],
+]) test('geometry rejects entire batch: ' + label, async () => {
+  const b = board(), before = structuredClone(b.state)
+  const ack = await b.invoke('apply_patch', { ...await prepare(b), geometry })
+  assert.equal(ack.error?.code, code, JSON.stringify(ack))
+  assert.equal(b.undo.length, 0)
+  assert.equal(b.context.readDraft(), undefined)
+  assert.deepEqual(b.state, before)
+})
+
+test('geometry cannot mix with replacement or silently pass as a no-op', async () => {
+  const b = board(), before = structuredClone(b.state)
+  const a = await newCard(b)
+  assert.equal((await b.invoke('apply_patch', { ...a, geometry: [{ index: 1, x: 25 }] })).error.code, 'INVALID_ARGS')
+  assert.equal((await b.invoke('apply_patch', moveArgs(b, [{ index: 1, x: 10 }]))).error.code, 'NO_CHANGE')
+  assert.deepEqual(b.state, before)
+  assert.equal(b.undo.length, 0)
+})
+
+test('geometry: revoking write during model discovery prevents the entire edit', async () => {
+  const b = board(), before = structuredClone(b.state), plan = await prepare(b)
+  plan.geometry = [{ index: 4, x: 27 }]
+  plan.settings.push({ key: 'unet', value: 'new' })
+  const fetch = b.context.fetch
+  b.context.fetch = async () => { b.context.mossCollabRuntime.access = 'read'; return fetch() }
+  assert.equal((await b.invoke('apply_patch', plan)).error.code, 'WRITE_NOT_AUTHORIZED')
+  assert.equal(b.undo.length, 0)
+  assert.deepEqual(b.state, before)
+})
+
+test('geometry wire: old full-update clients must see an invalid update, not a missing optional array', async () => {
+  let payload
+  const b = board(), plan = await prepare(b)
+  const tools = registry(async (_, args) => { payload = args; return { ok: true } })
+  await tools.apply_patch.execute({ ...plan, geometry: [{ index: 5, y: 230 }] })
+  assert.deepEqual(payload.boxes.update.at(-1), { index: 5, geometry: { y: 230 } })
+  const before = structuredClone(b.state)
+  payload.boxes.update.at(-1).geometry.metadata = { type: 'obj' }
+  const ack = await b.api.collabExecuteCommand({ ...auth, kind: 'apply_patch', args: payload })
+  assert.equal(ack.error.code, 'INVALID_BOX')
+  assert.deepEqual(b.state, before)
+})
+
+test('geometry read: missing response on a stale page is not an empty canvas', async () => {
+  const old = registry(async () => ({ ok: true, parts: ['prompt.geometry'], revision: 'old' }))
+  const args = { parts: ['prompt.geometry'] }
+  assert.equal((await old.read.execute(args)).error.code, 'GEOMETRY_UNAVAILABLE')
+  const b = withFrames(0)
+  assert.deepEqual((await b.invoke('read', args))['prompt.geometry'], [])
+})
+
+test('geometry: selected frame with missing legacy rotation retains local identity and missing fields', async () => {
+  const b = withFrames(2)
+  delete b.state.boxes[1].rotation
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  const before = structuredClone(b.state.boxes[1])
+  const moved = await b.invoke('apply_patch', moveArgs(b, [{ index: 2, y: 89 }]))
+  assert(moved.verified)
+  assert.deepEqual(structuredClone(b.state.boxes[1]), { ...before, y: 89 })
+})
+
+const goodColors = '["a","b","c","d","e"]'
+const batchFix = (receipt, values) => ({ repairId: receipt.repairId,
+  fixes: receipt.errors.map(({ path }, i) => ({ path, valueJson: values[i] })) })
+test('batch repair: both 6-color errors in a 24-frame replacement resolve with one bounded reply', async t => {
+  const { b, before, bridge, beat, call, answer } = await repairFixture(t)
+  const a = { ...await newCard(b), boxes: layout(24) }
+  for (const i of [0,5]) a.boxes[i].palette = ['a','b','c','d','e','f']
+  const failed = await call('apply_patch', a)
+  assert.equal(failed.remaining, 5)
+  assert.deepEqual(failed.errors.map(e => e.path), ['boxes[0].palette','boxes[5].palette'])
+  assert(failed.errors.every(e => e.actual === 6 && e.maximum === 5))
+  assert.equal(failed.applied, false)
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.deepEqual(b.state, before)
+  const args = batchFix(failed, [goodColors, '["d","a"]'])
+  args.fixes.reverse()
+  assert(JSON.stringify(args).length < 400)
+  const pending = call('repair_patch', args)
+  assert.equal((await call('repair_patch', args)).error.code, 'REPAIR_UNAVAILABLE')
+  await answer()
+  const result = await pending
+  assert(result.verified && result.persistence.draftSaved)
+  assert.equal(result.boxCount, 24)
+  assert.equal(result.generated, false)
+  assert.deepEqual(structuredClone(b.state.boxes[0].metadata.palette), JSON.parse(goodColors))
+  assert.deepEqual(structuredClone(b.state.boxes[5].metadata.palette), ['d','a'])
+  assert.equal(b.undo.length, 1)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+test('batch repair: errors across groups, including two bad fields in the same box', async t => {
+  const { b, plan, before, call, answer } = await repairFixture(t)
+  plan.add[0].desc = null
+  plan.update[0].rotation = 490
+  plan.geometry = [{ index: 14, y: -20, width: 9 }]
+  const failed = await call('apply_patch', plan)
+  assert.deepEqual(failed.errors.map(e => e.path), ['add[0].desc','update[0].rotation','update[0].palette','geometry[0].y','geometry[0].width'])
+  const args = batchFix(failed, ['"描述"','-1',goodColors,'780','99'])
+  const pending = call('repair_patch', { ...args, path: '', valueJson: '' })
+  await answer()
+  assert((await pending).verified)
+  assert.equal(b.state.boxes[1].rotation, -1)
+  assert.equal(b.state.boxes[13].width, 99)
+  assert.equal(b.state.boxes[13].y, 780)
+  assert.equal(b.state.boxes.at(-1).metadata.desc, '描述')
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+test('batch repair: reject mixed, malformed, duplicate, unlisted or cross-session fixes before consumption', async t => {
+  const { call, plan, bridge, beat, answer, b, before } = await repairFixture(t)
+  plan.update[1].y = -1
+  const failed = await call('apply_patch', plan)
+  const args = batchFix(failed, [goodColors, '900']), [f, g] = args.fixes
+  for (const fixes of [null, [], {}, [f, f], [f, { ...g, index: 3 }], [f, null], [f, { ...g, valueJson: 'bad' }],
+    [f, { ...g, path: 'update[1].index' }], [f, { ...g, path: 'constructor.prototype' }], Array(17).fill(g)]) {
+    assert.equal((await call('repair_patch', { ...args, fixes })).error.code, 'INVALID_REPAIR')
+  }
+  assert.equal((await call('repair_patch', { ...args, ...f })).error.code, 'INVALID_REPAIR')
+  assert.equal((await call('repair_patch', args, { agent: { id: 'other' } })).error.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.deepEqual(b.state, before)
+  const pending = call('repair_patch', args)
+  await answer()
+  assert((await pending).verified)
+})
+
+test('batch repair: partial correction rotates handles and rechecks untouched errors, geometry and revision', async t => {
+  const { b, call, plan, bridge, beat, answer } = await repairFixture(t)
+  plan.geometry = [{ index: 14, width: 0, y: -1 }]
+  const failed = await call('apply_patch', plan)
+  const args = batchFix(failed, [goodColors, '7', '0'])
+  const next = await call('repair_patch', args)
+  assert.deepEqual(next.errors.map(e => e.path), ['geometry[0].width'])
+  assert.equal(next.remaining, 4)
+  assert.equal(next.expiresAt, failed.expiresAt)
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.equal((await call('repair_patch', args)).error.code, 'REPAIR_UNAVAILABLE')
+  b.state.boxes[13].x = 80
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  const before = structuredClone(b.state)
+  const pending = call('repair_patch', batchFix(next, ['30']))
+  await answer()
+  assert.equal((await pending).error.code, 'STALE_REVISION')
+  assert.deepEqual(b.state, before)
+  assert.equal(b.undo.length, 0)
+})
+
+test('batch repair: error lists are capped; unlisted paths cannot be edited, omissions are revalidated', async t => {
+  const { b, call, beat, bridge, answer } = await repairFixture(t)
+  const a = await newCard(b)
+  for (const frame of a.boxes) frame.width = 7
+  const failed = await call('apply_patch', a)
+  assert.equal(failed.errors.length, 16)
+  assert.equal(failed.omittedErrors, 3)
+  const args = batchFix(failed, Array(16).fill('22'))
+  assert.equal((await call('repair_patch', { repairId: args.repairId, path: 'boxes[16].width', valueJson: '22' })).error.code, 'INVALID_REPAIR')
+  const next = await call('repair_patch', args)
+  assert.equal(next.errors.length, 3)
+  assert.equal(next.errors[0].path, 'boxes[16].width')
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  const pending = call('repair_patch', batchFix(next, ['23','24','25']))
+  await answer()
+  assert((await pending).verified)
+  assert.equal(b.state.boxes[18].width, 25)
+})
+
+test('batch repair: a write permission change invalidates every correction, even after regrant', async t => {
+  const { b, before, call, plan, bridge, beat } = await repairFixture(t)
+  plan.update[1].x = -1
+  const first = await call('apply_patch', plan)
+  const args = batchFix(first, [goodColors, '19'])
+  bridge.poll({ ...beat, canWrite: false, access: 'read' })
+  bridge.poll(beat)
+  assert.equal((await call('repair_patch', args)).error.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.deepEqual(b.state, before)
 })

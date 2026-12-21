@@ -2116,10 +2116,9 @@ window.__ModuleLoader__.load({
         for (const item of value) if (typeof item !== 'string' || item.length > 100) throw collabError('INVALID_BOX', 'palette 的每项必须是最多 100 字符的字符串。')
         return value.map((item) => item.trim()).filter(Boolean)
       }
-      const normalize = (input, old) => {
-        if (!input || typeof input !== 'object' || Array.isArray(input)) throw collabError('INVALID_BOX', '每个画框定义必须是对象。')
-        const kind = normalizeKind(input.kind)
-        for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
+      const geometryKeys = ['x', 'y', 'width', 'height', 'rotation']
+      const checkGeometry = input => {
+        for (const key of geometryKeys) {
           if (!Number.isSafeInteger(input[key])) throw collabError('INVALID_BOX', key + ' 必须是整数（画布像素；rotation 为整数角度）。')
         }
         if (input.rotation < -360 || input.rotation > 360) throw collabError('INVALID_BOX', 'rotation 必须在 -360 到 360 度之间。')
@@ -2129,6 +2128,11 @@ window.__ModuleLoader__.load({
         if (input.x + input.width > canvasWidth || input.y + input.height > canvasHeight) {
           throw collabError('BOX_OUT_OF_BOUNDS', '画框超出当前画布 ' + canvasWidth + '×' + canvasHeight + '；不会静默裁剪坐标。')
         }
+      }
+      const normalize = (input, old) => {
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw collabError('INVALID_BOX', '每个画框定义必须是对象。')
+        const kind = normalizeKind(input.kind)
+        checkGeometry(input)
         if (typeof input.desc !== 'string' || typeof input.text !== 'string') throw collabError('INVALID_BOX', 'desc 和 text 必须是字符串。')
         if (input.desc.length > 20000 || input.text.length > 20000) throw collabError('INVALID_BOX', '单个画框的 desc/text 不能超过 20000 字符。')
         if (kind !== 'text' && input.text !== '') throw collabError('INVALID_BOX', 'object/character 画框请用 desc 描述内容，text 必须为空字符串。')
@@ -2169,15 +2173,31 @@ window.__ModuleLoader__.load({
         }
         return { boxes, summary: { mode: 'replace_all', beforeCount: original.length, afterCount: boxes.length } }
       }
-      const next = original.map((box) => ({ ...box, metadata: { ...(box.metadata || {}) } }))
+      const next = original.slice()
       const touched = new Set()
+      let geometryUpdated = 0
       for (const update of updates) {
         if (!Number.isInteger(update.index) || update.index < 0 || update.index >= original.length) {
           throw collabError('INVALID_BOX_INDEX', '当前只有 ' + original.length + ' 个画框；新增用 add，不要在 update 中编造新索引。整套重做用 moss_workbench_apply_patch 的 boxesMode: "replace_all" 和 boxes。')
         }
         if (touched.has(update.index)) throw collabError('INVALID_BOX', '同一画框在一次批量里只能更新一次。')
         touched.add(update.index)
-        next[update.index] = normalize(update, original[update.index])
+        const old = original[update.index]
+        if (Object.hasOwn(update, 'geometry')) {
+          const delta = update.geometry
+          if (Object.keys(update).some(k => k !== 'index' && k !== 'geometry') || !delta || typeof delta !== 'object' ||
+              Array.isArray(delta) || !Object.keys(delta).length || Object.keys(delta).some(k => !geometryKeys.includes(k))) {
+            throw collabError('INVALID_BOX', '几何修改只能指定位置、尺寸和旋转角度，不能替换画框内容。')
+          }
+          // Inherit from the actual revision, never from the lossy read view.
+          // A missing rotation means zero; do not materialize it on an unrelated edit.
+          const moved = { ...old, ...delta }
+          checkGeometry({ rotation: 0, ...moved })
+          next[update.index] = moved
+          geometryUpdated++
+        } else {
+          next[update.index] = normalize(update, old)
+        }
       }
       const removed = new Set()
       for (const index of removals) {
@@ -2198,6 +2218,7 @@ window.__ModuleLoader__.load({
           beforeCount: original.length,
           added: additions.length,
           updated: updates.length,
+          ...(geometryUpdated ? { geometryUpdated } : {}),
           removed: removals.length,
           afterCount: kept.length,
         },
@@ -2205,16 +2226,18 @@ window.__ModuleLoader__.load({
     }
 
     /** Agent-facing, read-only projection of workspace boxes (index starts at 1). */
-    function collabBoxViews(boxes) {
+    function collabBoxViews(boxes, geometryOnly = false) {
       return (Array.isArray(boxes) ? boxes : []).map((box, index) => {
         const meta = (box && box.metadata) || {}
         return {
           index: index + 1,
           kind: meta.type === 'text' ? 'text' : meta.character ? 'character' : 'object',
-          text: meta.type === 'text' ? String(meta.text || '') : String(meta.desc || ''),
-          desc: String(meta.desc || ''),
+          ...(!geometryOnly ? {
+            text: meta.type === 'text' ? String(meta.text || '') : String(meta.desc || ''),
+            desc: String(meta.desc || ''),
+          } : {}),
           rotation: Number(box.rotation) || 0,
-          palette: Array.isArray(meta.palette) ? meta.palette.filter((item) => typeof item === 'string' && item).slice(0, 5) : [],
+          ...(!geometryOnly ? { palette: Array.isArray(meta.palette) ? meta.palette.filter((item) => typeof item === 'string' && item).slice(0, 5) : [] } : {}),
           x: Number(box.x) || 0,
           y: Number(box.y) || 0,
           width: Number(box.width) || 0,
@@ -23787,9 +23810,10 @@ window.__ModuleLoader__.load({
             presetApplied: latest.mossPresetApplied,
           }
         }
+        if (expanded.has('prompt.geometry')) result['prompt.geometry'] = collabBoxViews(latest.boxes, true)
         if (expanded.has('prompt.boxes')) {
           result['prompt.boxes'] = collabBoxViews(latest.boxes)
-          result.boxesNote = '原索引从 1 起，新增用 add。整套换框或多类修改用 moss_workbench_apply_patch；仅局部改框用 moss_workbench_update_boxes。object/character 填 desc、text 留空；文字框填 text，desc 可作图注。'
+          result.boxesNote = '原索引从 1 起。仅移框、缩放或转角用 moss_workbench_apply_patch 的 geometry；改内容用完整 update，新增用 add。object/character 填 desc、text 留空；文字框填 text。'
         }
         if (expanded.has('prompt.preset')) {
           const preset = latest.activePreset
@@ -24066,7 +24090,8 @@ window.__ModuleLoader__.load({
         if (whole.length) lines.push('整段重写：' + whole.map(edit => edit.field === 'summary' ? '整图描述' : '负面提示词').join('、') + '。')
         if (fields.length && args.edits.length > whole.length) lines.push('提示词局部替换 ' + (args.edits.length - whole.length) + ' 处。')
         if (summary?.mode === 'replace_all') lines.push('整套替换画框：' + summary.beforeCount + ' → ' + summary.afterCount + ' 个。')
-        else if (summary) lines.push('画框：新增 ' + summary.added + '，更新 ' + summary.updated + '，删除 ' + summary.removed + '。')
+        else if (summary) lines.push('画框：新增 ' + summary.added + '，更新 ' + summary.updated +
+          (summary.geometryUpdated ? '（其中仅几何 ' + summary.geometryUpdated + '）' : '') + '，删除 ' + summary.removed + '。')
         if (changed.length) lines.push('全局生成偏好：' + changed.join('、') + '，会影响后续工作流。')
         if (skipped.length) lines.push('已跳过相同设置：' + skipped.join('、') + '。')
         const result = {
