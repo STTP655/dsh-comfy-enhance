@@ -1,13 +1,13 @@
 /**
  * MOSS workspace collaboration bridge (v1).
  *
- * The browser remains the only source of truth. This module keeps only an
- * in-memory command queue: the host asks the bound workbench for a snapshot or
+ * The browser remains the only source of truth. The host keeps an in-memory
+ * command queue and bounded, short-lived, undispatched correction plans. It asks for a snapshot or
  * sends a validated edit command, and the browser returns an acknowledged
  * result. No full workspace state is continuously mirrored to disk or memory.
  */
 
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, stat, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { homedir } from 'node:os'
@@ -16,6 +16,10 @@ export const MOSS_COLLAB_POLL_MS = 350
 export const MOSS_COLLAB_TTL_MS = 4500
 export const MOSS_COLLAB_COMMAND_TIMEOUT_MS = 12000
 const COMMAND_KEEP_MS = 60000
+const REPAIR_TTL_MS = 120000
+const REPAIR_MAX_BYTES = 512 * 1024
+const REPAIR_MAX_PLANS = 4
+const REPAIR_MAX_TRIES = 5
 const MAX_WAIT_MS = 120000
 const WAIT_SCHEMA = { type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, description: '等成图传 120000；0 立即返回。超时只用原 generation.id 查进度，勿重提。' }
 const PATCH_SETTINGS = ['steps', 'cfg', 'seed', 'seedMode', 'sampler', 'scheduler', 'unet', 'clip', 'vae']
@@ -132,6 +136,47 @@ export function createMossCollabBridge(options = {}) {
   const commands = new Map()
   const now = () => Date.now()
 
+  // The workbench session tag is shared. A correction belongs to the calling
+  // DSH agent, never to the tag, and cannot outlive this write binding.
+  const repairs = new Map()
+  function forgetRepair(owner) {
+    const old = repairs.get(owner)
+    if (old) clearTimeout(old.timer)
+    repairs.delete(owner)
+  }
+  function clearRepairs() {
+    for (const owner of repairs.keys()) forgetRepair(owner)
+  }
+  function writable(instanceId) {
+    return activeLive(now()) && active.canWrite && active.instanceId === instanceId
+  }
+  function holdRepair(owner, args, issue, previous) {
+    if (typeof owner !== 'string' || !owner || !writable(args.instanceId)) return null
+    const expiresAt = previous?.expiresAt ?? now() + REPAIR_TTL_MS
+    const remaining = previous ? previous.remaining - 1 : REPAIR_MAX_TRIES
+    const json = JSON.stringify(args)
+    if (remaining <= 0 || expiresAt <= now() || Buffer.byteLength(json) > REPAIR_MAX_BYTES) return null
+    forgetRepair(owner)
+    if (repairs.size >= REPAIR_MAX_PLANS) forgetRepair(repairs.keys().next().value)
+    const repairId = 'repair-' + randomUUID()
+    const timer = setTimeout(() => forgetRepair(owner), expiresAt - now())
+    timer.unref?.()
+    repairs.set(owner, { repairId, expiresAt, remaining, issue, json, timer, instanceId: args.instanceId })
+    return { repairId, expiresAt, remaining }
+  }
+  function takeRepair(owner, id, path) {
+    const entry = repairs.get(owner)
+    if (!entry || entry.repairId !== id || !id) throw codedError('REPAIR_UNAVAILABLE', '纠错计划不存在、已使用或已失效，请重新核对工作台。')
+    if (!writable(entry.instanceId) || entry.expiresAt <= now()) {
+      forgetRepair(owner)
+      throw codedError('REPAIR_UNAVAILABLE', '纠错已过期或工作台已断开，请重新核对工作台。')
+    }
+    if (path !== entry.issue.path) throw codedError('INVALID_REPAIR', '仅可修改本次回执 errors[0].path 指定的字段。')
+    // Consume synchronously before dispatch, including on an uncertain ACK.
+    forgetRepair(owner)
+    return entry
+  }
+
   function clearWaiter(command) {
     if (!command.waiter) return
     clearTimeout(command.waiter.timer)
@@ -231,6 +276,7 @@ export function createMossCollabBridge(options = {}) {
       }
     }
     if (!activeLive(at) && active) {
+      clearRepairs()
       active = null
       invalidateCommands('COLLAB_OFFLINE')
     }
@@ -248,7 +294,9 @@ export function createMossCollabBridge(options = {}) {
     const bindingChanged =
       previous &&
       (previous.workflowFile !== workflowFile ||
+        previous.sessionId !== sessionId ||
         previous.loadGeneration !== loadGeneration)
+    if (bindingChanged || !canWrite || previous?.canGenerate !== canGenerate) clearRepairs()
     if (bindingChanged) {
       invalidateCommands('BINDING_CHANGED')
     } else if (previous && previous.canWrite && !canWrite) {
@@ -312,6 +360,7 @@ export function createMossCollabBridge(options = {}) {
   function unregister(input = {}) {
     const instanceId = typeof input.instanceId === 'string' ? input.instanceId.trim() : ''
     if (active && active.instanceId === instanceId) {
+      clearRepairs()
       invalidateCommands('COLLAB_CLOSED')
       active = null
     }
@@ -401,34 +450,50 @@ export function createMossCollabBridge(options = {}) {
   }
 
   function dispose() {
+    clearRepairs()
     if (active) {
       invalidateCommands('COLLAB_CLOSED')
       active = null
     }
   }
 
-  return { poll, unregister, dispatch, dispose }
+  return { poll, unregister, dispatch, dispose, holdRepair, takeRepair, forgetRepair }
 }
 
 function checkBox(box, index, updating, group = updating ? 'update' : 'add') {
   const label = group + '[' + index + ']'
+  // Only validator-selected fields can be corrected. Never parse caller paths,
+  // and never let a correction retarget an index or change the operation.
+  const invalid = (field, message, details = {}) => {
+    const path = label + '.' + field
+    const error = codedError('INVALID_ARGS', path + ' ' + message)
+    error.boxIssue = { group, index, field, path, code: 'INVALID_BOX_FIELD', ...details }
+    throw error
+  }
   if (!isObject(box)) throw codedError('INVALID_ARGS', label + ' 必须是对象。')
   const allowed = ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette', ...(updating ? ['index'] : [])]
-  if (Object.keys(box).some((key) => !allowed.includes(key))) throw codedError('INVALID_ARGS', label + ' 包含未知字段。')
+  const unknown = Object.keys(box).find(key => !allowed.includes(key))
+  if (unknown !== undefined) {
+    const hint = /^[A-Za-z_][A-Za-z_0-9]{0,40}$/.test(unknown) ? ' ' + unknown : ''
+    throw codedError('INVALID_ARGS', label + ' 包含未知字段' + hint + '。仅 update 带 index，勿写辅助字段。')
+  }
   if (updating && (!Number.isSafeInteger(box.index) || box.index < 1)) throw codedError('INVALID_ARGS', label + '.index 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
-  if (box.kind !== 'object' && box.kind !== 'character' && box.kind !== 'text') throw codedError('INVALID_ARGS', label + '.kind 只能是 object、character 或 text。')
+  if (box.kind !== 'object' && box.kind !== 'character' && box.kind !== 'text') invalid('kind', '只能是 object、character 或 text。')
   for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
-    if (!Number.isSafeInteger(box[key])) throw codedError('INVALID_ARGS', label + '.' + key + ' 必须是整数（画布像素/角度）。')
+    if (!Number.isSafeInteger(box[key])) invalid(key, '必须是整数（画布像素/角度）。')
   }
-  if (box.x < 0 || box.y < 0 || box.x > 100000 || box.y > 100000) throw codedError('INVALID_ARGS', label + ' 的 x/y 超出合理范围（不能为负）。')
-  if (box.width < 16 || box.height < 16 || box.width > 100000 || box.height > 100000) throw codedError('INVALID_ARGS', label + ' 的 width/height 必须为至少 16 像素的整数。')
-  if (box.rotation < -360 || box.rotation > 360) throw codedError('INVALID_ARGS', label + '.rotation 必须在 -360 到 360 度之间。')
-  if (typeof box.desc !== 'string' || typeof box.text !== 'string' || box.desc.length > 20000 || box.text.length > 20000) {
-    throw codedError('INVALID_ARGS', label + ' 的 desc/text 必须是字符串，各最多 20000 字符。')
+  for (const key of ['x', 'y']) if (box[key] < 0 || box[key] > 100000) invalid(key, '必须在 0–100000 之间。')
+  for (const key of ['width', 'height']) if (box[key] < 16 || box[key] > 100000) invalid(key, '必须在 16–100000 像素之间。')
+  if (box.rotation < -360 || box.rotation > 360) invalid('rotation', '必须在 -360 到 360 度之间。')
+  for (const key of ['desc', 'text']) {
+    if (typeof box[key] !== 'string' || box[key].length > 20000) invalid(key, '必须是最多 20000 字符的字符串。')
   }
-  if (box.kind !== 'text' && box.text !== '') throw codedError('INVALID_ARGS', label + ' 为 object/character 时请用 desc，text 必须为空字符串。')
-  if (!Array.isArray(box.palette) || box.palette.length > 5 || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
-    throw codedError('INVALID_ARGS', label + '.palette 必须是最多 5 个字符串的数组。')
+  if (box.kind !== 'text' && box.text !== '') invalid('text', '非文字框必须为空字符串，描述放 desc。')
+  if (Array.isArray(box.palette) && box.palette.length > 5) {
+    invalid('palette', '最多 5 项，请明确选择保留的颜色。', { code: 'TOO_MANY_COLORS', actual: box.palette.length, maximum: 5 })
+  }
+  if (!Array.isArray(box.palette) || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
+    invalid('palette', '必须是最多 5 个字符串的数组，每项最多 100 字符。')
   }
   const copy = { kind: box.kind, x: box.x, y: box.y, width: box.width, height: box.height, desc: box.desc, text: box.text, rotation: box.rotation, palette: [...box.palette] }
   if (updating) copy.index = box.index
@@ -438,7 +503,7 @@ function checkBox(box, index, updating, group = updating ? 'update' : 'add') {
 /** Validate the lightweight tool arguments before sending them to the browser. */
 // Reuse the single-operation validators. No subcommand is dispatched here:
 // the browser will check the entire plan against one live revision before writing.
-function validateWorkspacePatch(args) {
+function validateWorkspacePatch(args, ignoredFields = {}) {
   const { instanceId, expectedRevision, edits = [], add = [], update = [], remove = [], settings = [], settingsVersion = '' } = args
   const { boxesMode = 'patch', boxes = [] } = args
   if (typeof instanceId !== 'string' || !instanceId || typeof expectedRevision !== 'string' || !expectedRevision || expectedRevision.length > 200) {
@@ -448,6 +513,20 @@ function validateWorkspacePatch(args) {
     throw codedError('INVALID_ARGS', 'edits/add/update/remove/settings 必须是数组，设置项不可重复。')
   }
   const plan = { instanceId, expectedRevision }
+  // Merge only. Work on a copy: the execution arguments are frozen. Anything
+  // not matched here still reaches the strict validator, including index > 0.
+  function normalize(box, group) {
+    if (!isObject(box)) return box
+    const clean = { ...box }
+    const omit = key => {
+      delete clean[key]
+      ignoredFields[key] = (ignoredFields[key] || 0) + 1
+    }
+    if (group !== 'update' && clean.index === 0) omit('index')
+    if (clean.x_note === '') omit('x_note')
+    if (clean.palette_provided === true && Array.isArray(clean.palette)) omit('palette_provided')
+    return clean
+  }
   if (edits.length) plan.edits = validateAgentArgs('edit_prompt', { instanceId, expectedRevision, edits }).edits
   if (!['patch', 'replace_all'].includes(boxesMode) || !Array.isArray(boxes)) {
     throw codedError('INVALID_ARGS', 'boxesMode 只能是 patch 或 replace_all，boxes 必须是数组。')
@@ -459,11 +538,12 @@ function validateWorkspacePatch(args) {
     }
     // Distinct wire shape: an older workbench cannot mistake a replacement
     // for an append, and no existing indices or synthetic removals are sent.
-    plan.boxes = { replaceAll: Array.from(boxes, (box, i) => checkBox(box, i, false, 'boxes')) }
+    plan.boxes = { replaceAll: Array.from(boxes, (box, i) => checkBox(normalize(box, 'boxes'), i, false, 'boxes')) }
   } else if (boxes.length) {
     throw codedError('INVALID_ARGS', '只有明确替换所有旧框时，才可传 boxes 并指定 boxesMode: "replace_all"。')
   } else if (deltaCount) {
-    const delta = validateAgentArgs('update_boxes', { instanceId, expectedRevision, add, update, remove })
+    const delta = validateAgentArgs('update_boxes', { instanceId, expectedRevision, remove,
+      add: add.map(box => normalize(box, 'add')), update: update.map(box => normalize(box, 'update')) })
     plan.boxes = { add: delta.add, update: delta.update, remove: delta.remove }
   }
   if (settings.length) {
@@ -946,7 +1026,7 @@ function projectReceipt(name, args, value) {
       'idempotentReplay', 'cancelled', 'alreadyTerminal', 'message', 'note']), generation }
   }
   if (value.verified !== true || value.verification?.allPassed !== true) return value
-  const receipt = pick(value, ['instanceId', 'revision', 'version', 'fieldVersions', 'changed', 'skipped', 'skipReason', 'summary', 'changes',
+  const receipt = pick(value, ['instanceId', 'revision', 'version', 'fieldVersions', 'changed', 'skipped', 'skipReason', 'normalized', 'summary', 'changes',
     'verified', 'warning', 'generated', 'scope', 'settingsVersion', 'boxCount', 'fields', 'appliedEdits', 'ok'])
   receipt.verification = { allPassed: true }
   if (value.persistence) receipt.persistence = pick(value.persistence, ['draftSaved', 'persisted'])
@@ -1007,6 +1087,53 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
       }
     },
   })
+  // Only pre-dispatch box validation can issue a handle. Never turn a browser
+  // error, version conflict, timeout or lost receipt into a replayable write.
+  const merge = async (args, exec, previous) => {
+    const owner = exec?.agent?.id
+    if (exec?.signal?.aborted) throw codedError('TOOL_CANCELLED', '工具调用已取消。')
+    if (!isObject(args)) throw codedError('INVALID_ARGS', '工具参数必须是对象。')
+    if (!previous) bridge.forgetRepair?.(owner)
+    const ignoredFields = {}
+    let clean
+    try {
+      clean = validateWorkspacePatch(args, ignoredFields)
+    } catch (error) {
+      const issue = error?.boxIssue
+      if (!issue) throw error
+      const handle = bridge.holdRepair?.(owner, args, issue, previous)
+      const result = { ...structuredToolFailure(error), applied: false, errors: [issue] }
+      if (handle) {
+        Object.assign(result, handle)
+        result.next = '仅用 moss_workbench_repair_patch 提交 repairId、原样 path 和该字段的新值 valueJson，不要重发整批。'
+      }
+      return result
+    }
+    const result = await bridge.dispatch('apply_patch', clean, exec?.agent, { signal: exec?.signal })
+    if (!isObject(result)) return result
+    return { ...result, capturedAt: Date.now(),
+      ...(Object.keys(ignoredFields).length ? { normalized: { ignoredFields } } : {}) }
+  }
+  const repair = async (args, exec) => {
+    if (!isObject(args) || Object.keys(args).some(key => !['repairId', 'path', 'valueJson', 'responseMode'].includes(key)) ||
+        typeof args.repairId !== 'string' || typeof args.path !== 'string' || typeof args.valueJson !== 'string' || args.valueJson.length > 120002) {
+      throw codedError('INVALID_REPAIR', '只可提供 repairId、path、valueJson 和可选 responseMode。')
+    }
+    if (exec?.signal?.aborted) throw codedError('TOOL_CANCELLED', '工具调用已取消。')
+    let value
+    try { value = JSON.parse(args.valueJson) } catch {
+      throw codedError('INVALID_REPAIR', 'valueJson 必须是单个合法 JSON 值；未提交，可更正格式后沿用该 ID。')
+    }
+    if (!(typeof value === 'string' || Number.isSafeInteger(value) ||
+        (Array.isArray(value) && value.every(item => typeof item === 'string')))) {
+      throw codedError('INVALID_REPAIR', '仅可传入字符串、整数或颜色字符串数组。')
+    }
+    const entry = bridge.takeRepair(exec?.agent?.id, args.repairId, args.path)
+    const original = JSON.parse(entry.json)
+    const { group, index, field } = entry.issue
+    original[group][index][field] = value
+    return merge(original, exec, entry)
+  }
   const execFor = (kind) => async (args, exec) => {
     const statusRequestedAt = Date.now()
     const validated = validateAgentArgs(kind, args)
@@ -1025,7 +1152,6 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
         ...(validated.megapixels === undefined ? {} : { megapixels: validated.megapixels }),
       },
       update_boxes: validated,
-      apply_patch: validated,
       generate: {
         mode: validated.mode,
         ...(validated.instanceId === undefined ? {} : { instanceId: validated.instanceId }),
@@ -1321,7 +1447,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
           expectedRevision: { type: 'string', description: '最新画板 revision，非 submission.revision。' },
           add: {
             type: 'array', maxItems: 50,
-            description: '新增并追加到列表末尾的画框；没有新增传 []。',
+            description: '追加新框，不带 index；无新增传 []。palette 最多 5 项。',
             items: {
               type: 'object', additionalProperties: false,
               required: ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette'],
@@ -1420,7 +1546,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const { instanceId, expectedRevision, add, update, remove } = props('update_boxes')
   definitions.push(make(
     'moss_workbench_apply_patch',
-    '可读写时，整套换框或同时改正文、画框、全局设置中的两类以上，首选本工具一次提交。先取版本，空数组填 []，LoRA、画布另改。冲突整批拒绝，可一次撤销，不生图；verified 后用新 revision。',
+    '可读写时，整套换框或多类修改首选本工具。先取版本，空操作填 []；仅 update 带 index，勿加辅助字段。LoRA、画布另改。冲突整批拒绝，可一次撤销，不生图。若有 repairId 用 moss_workbench_repair_patch；verified 后用新 revision。',
     {
       type: 'object', additionalProperties: false, required: ['instanceId', 'expectedRevision'],
       properties: {
@@ -1439,7 +1565,20 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
         },
       },
     },
-    execFor('apply_patch'),
+    (args, exec) => merge(args, exec),
+  ))
+  definitions.push(make(
+    'moss_workbench_repair_patch',
+    '仅纠正未提交的合并请求中报错的一个画框字段。沿用原版本，整批重验并写入，不生图。仅此会话最近一份，2 分钟内最多 5 次；只用最新回执，失效或结果不明先重读。',
+    {
+      type: 'object', additionalProperties: false, required: ['repairId', 'path', 'valueJson'],
+      properties: {
+        repairId: { type: 'string', description: '失败回执的 repairId。' },
+        path: { type: 'string', description: '照抄 errors[0].path，不自行换算索引。' },
+        valueJson: { type: 'string', maxLength: 120002, description: '单字段 JSON 字符串，例如 ["#112233","#445566"]、120 或 "文字"；颜色最多 5 项。' },
+      },
+    },
+    repair,
   ))
   let count = 0
   for (const definition of definitions) {

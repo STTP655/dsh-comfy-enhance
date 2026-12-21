@@ -25,7 +25,7 @@ function registry(dispatch) {
   const count = registerMossAgentTools({ tools: { register(tool) {
     tools[tool.name.replace('moss_workbench_', '')] = tool
   } } }, { dispatch })
-  assert.equal(count, 10)
+  assert.equal(count, 11)
   return tools
 }
 function render(tool, args, data) { return JSON.parse(tool.output.render(args, data)[0].text) }
@@ -74,7 +74,7 @@ async function prepare(b) {
   const r = await b.invoke('read', readArgs)
   return { instanceId: r.instanceId, expectedRevision: r.revision, settingsVersion: r['settings.generation'].version,
     edits: [{ field: 'summary', oldText: '红色', newText: '蓝色', expectedVersion: r['prompt.summary'].version }],
-    add: [box], update: [{ ...box, index: 3 }], remove: [1], settings: [{ key: 'cfg', value: '4.5' }] }
+    add: [structuredClone(box)], update: [{ ...box, index: 3 }], remove: [1], settings: [{ key: 'cfg', value: '4.5' }] }
 }
 
 test('one tool dispatch merges three operations, persists both stores and undoes together', async () => {
@@ -771,4 +771,270 @@ test('reuse generation versions for replacement without another full board read'
   assert.deepEqual(ack.skipped, ['seedMode'])
   assert.equal(b.calls.filter(k => k === 'read').length, reads)
   assert.equal(b.sent.length, 1)
+})
+
+// Reproduce the five large retries using only the observed parameter shapes.
+for (const [label, group, extra, count] of [
+  ['whole frame placeholder', 'boxes', { index: 0 }, 11],
+  ['explicit palette marker', 'update', { palette_provided: true }, 3],
+  ['empty annotation', 'boxes', { x_note: '' }, 1],
+  ['addition placeholder', 'add', { index: 0 }, 2],
+]) test('normalize merge: ' + label, async () => {
+  const b = withFrames(19), before = structuredClone(b.state)
+  const plan = group === 'boxes' ? await newCard(b) : await prepare(b)
+  if (group === 'update') plan.remove = []
+  plan[group] = layout(group === 'boxes' ? 19 : count).map((item, i) => ({ ...item,
+    ...(group === 'update' ? { index: i + 1 } : {}), ...(i < count ? extra : {}) }))
+  const original = structuredClone(plan)
+  for (const item of plan[group]) Object.freeze(item)
+  const ack = await b.invoke('apply_patch', Object.freeze(plan))
+  assert.equal(ack.verified, true, JSON.stringify(ack))
+  assert.deepEqual(ack.normalized.ignoredFields, { [Object.keys(extra)[0]]: count })
+  assert.deepEqual(plan, original)
+  assert.equal(b.calls.filter(k => k === 'apply_patch').length, 1)
+  assert.equal(b.undo.length, 1)
+  assert(ack.persistence.draftSaved)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+// Exercise the real bridge, including its heartbeat, command queue and ACK.
+async function repairFixture(t) {
+  const b = withFrames(26), before = structuredClone(b.state), plan = await prepare(b)
+  plan.edits = (await rewrite(b, 'summary', '新正文'.repeat(1700))).edits
+  plan.update = layout(8).map((item, i) => ({ ...item, index: i + 2 }))
+  plan.remove = []
+  plan.update[0].palette = ['a', 'b', 'c', 'd', 'e', 'f']
+  const tools = {}, bridge = createMossCollabBridge(), exec = { agent: { id: 'session-one' } }
+  t.after(() => bridge.dispose())
+  registerMossAgentTools({ tools: { register(tool) { tools[tool.name.slice(15)] = tool } } }, bridge)
+  const beat = { ...auth, canRead: true, canWrite: true, canGenerate: false }
+  bridge.poll(beat)
+  const call = async (name, args, identity = exec) => render(tools[name], args, await tools[name].execute(args, identity))
+  const answer = async () => {
+    const { commands } = bridge.poll(beat)
+    assert.equal(commands.length, 1)
+    assert.equal(commands[0].kind, 'apply_patch')
+    assert.equal(commands[0].args.expectedRevision, plan.expectedRevision)
+    const ack = await b.api.collabExecuteCommand(commands[0])
+    bridge.poll({ ...beat, completed: [{ ...ack, id: commands[0].id }] })
+  }
+  const fix = receipt => ({ repairId: receipt.repairId, path: 'update[0].palette', valueJson: '["a","b","c","d","e"]' })
+  return { b, before, plan, bridge, beat, exec, call, answer, fix }
+}
+
+test('repair merge: six colors are never truncated; correct only the palette then undo the whole batch', async t => {
+  const { b, before, plan, bridge, beat, call, answer, fix } = await repairFixture(t)
+  const failed = await call('apply_patch', plan)
+  assert(failed.repairId, JSON.stringify(failed))
+  assert.equal(failed.applied, false)
+  assert.equal(failed.errors[0].path, 'update[0].palette')
+  assert.equal(failed.errors[0].actual, 6)
+  assert.equal(failed.errors[0].maximum, 5)
+  assert(!JSON.stringify(failed).includes('新正文'))
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.deepEqual(b.state, before)
+  assert.equal(b.undo.length, 0)
+  const correction = fix(failed)
+  assert(JSON.stringify(correction).length < 200)
+  const pending = call('repair_patch', correction)
+  await answer()
+  const result = await pending
+  assert(result.verified && result.persistence.persisted && result.persistence.draftSaved)
+  assert.equal(result.generated, false)
+  assert.equal(result.boxCount, 27)
+  assert.equal(b.state.summary, plan.edits[0].newText)
+  assert.deepEqual(structuredClone(b.state.boxes[1].metadata.palette), ['a','b','c','d','e'])
+  assert.equal(b.undo.length, 1)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+  assert.equal((await call('repair_patch', correction)).error.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(bridge.poll(beat).commands, [])
+})
+
+for (const [label, group, extra] of [
+  ['nonzero replacement index', 'boxes', { index: 1 }],
+  ['string placeholder', 'add', { index: '0' }],
+  ['zero update target', 'update', { index: 0 }],
+  ['annotation with content', 'update', { x_note: 'not empty' }],
+  ['unknown field even if empty', 'add', { free_note: '' }],
+  ['false palette marker', 'update', { palette_provided: false }],
+  ['missing palette', 'update', { palette_provided: true, palette: undefined }],
+  ['wrong type', 'update', { palette_provided: 'true' }],
+]) test('strict box fields: ' + label, async t => {
+  const { call, b, before, bridge, beat } = await repairFixture(t)
+  const a = group === 'boxes' ? await newCard(b) : await prepare(b)
+  Object.assign(a[group][0], extra)
+  const rejected = await call('apply_patch', a)
+  assert.equal(rejected.error?.code, 'INVALID_ARGS')
+  assert.equal(rejected.repairId, undefined)
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.deepEqual(b.state, before)
+})
+
+test('repair cannot change identity, revision, index, unrelated fields or operation type', async t => {
+  const { call, bridge, beat, plan, fix, answer } = await repairFixture(t)
+  const failed = await call('apply_patch', plan), args = fix(failed)
+  for (const extra of [{ instanceId: 'desk' }, { expectedRevision: 'other' }, { settings: [] },
+    { path: 'update[0].index' }, { path: 'add[0].palette' }, { path: 'constructor.prototype' },
+    { valueJson: '[],' }, { valueJson: '{}' }, { valueJson: 'null' }, { valueJson: '[{}]' }]) {
+    assert.equal((await call('repair_patch', { ...args, ...extra })).error.code, 'INVALID_REPAIR')
+  }
+  for (const caller of [{ agent: { id: 'another-session' } }, {}, { agent: {} }]) {
+    assert.equal((await call('repair_patch', args, caller)).error.code, 'REPAIR_UNAVAILABLE')
+  }
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  const first = call('repair_patch', args)
+  const duplicate = await call('repair_patch', args)
+  assert.equal(duplicate.error.code, 'REPAIR_UNAVAILABLE')
+  await answer()
+  assert((await first).verified)
+})
+
+test('next invalid field rotates the ID, preserves the original deadline, and validates all writes', async t => {
+  const { call, plan, b, before, bridge, beat, answer, fix } = await repairFixture(t)
+  plan.update[1].rotation = 361
+  plan.add[0].index = 0
+  const first = await call('apply_patch', plan)
+  plan.edits[0].newText = 'later caller mutation'
+  const second = await call('repair_patch', fix(first))
+  assert.equal(second.errors[0].path, 'update[1].rotation')
+  assert.notEqual(first.repairId, second.repairId)
+  assert.equal(second.remaining, 4)
+  assert.equal(second.expiresAt, first.expiresAt)
+  assert.equal((await call('repair_patch', fix(first))).error.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(bridge.poll(beat).commands, [])
+  assert.deepEqual(b.state, before)
+  const pending = call('repair_patch', { repairId: second.repairId, path: second.errors[0].path, valueJson: '-17', responseMode: 'full' })
+  await answer()
+  const ack = await pending
+  assert.equal(ack.verified, true)
+  assert.deepEqual(ack.normalized.ignoredFields, { index: 1 })
+  assert.equal(b.state.boxes[2].rotation, -17)
+  assert.equal(b.state.summary, '新正文'.repeat(1700))
+  assert.equal(b.undo.length, 1)
+})
+
+for (const [reason, change] of [
+  ['write permission withdrawn', (s) => s.bridge.poll({ ...s.beat, canWrite: false })],
+  ['workflow changed', (s) => s.bridge.poll({ ...s.beat, workflowFile: 'other' })],
+  ['binding tag changed', (s) => s.bridge.poll({ ...s.beat, sessionId: 'other' })],
+  ['workbench reloaded', (s) => s.bridge.poll({ ...s.beat, loadGeneration: 'next' })],
+  ['unregistered', (s) => s.bridge.unregister(s.beat)],
+  ['disposed', (s) => s.bridge.dispose()],
+  ['disconnected', (s, t) => t.mock.timers.tick(5000)],
+  ['expired while online', (s, t) => { for (let i = 0; i < 31; i++) { t.mock.timers.tick(4000); s.bridge.poll(s.beat) } }],
+  ['superseded by another plan', async s => { await s.call('apply_patch', s.plan) }],
+]) test('old repair cannot revive: ' + reason, async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  const s = await repairFixture(t), first = await s.call('apply_patch', s.plan)
+  assert.equal(first.expiresAt, 121000)
+  await change(s, t)
+  s.bridge.poll(s.beat)
+  const res = await s.call('repair_patch', s.fix(first))
+  assert.equal(res.error?.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(s.bridge.poll(s.beat).commands, [])
+  assert.deepEqual(s.b.state, s.before)
+  assert.equal(s.b.undo.length, 0)
+})
+
+for (const [code, change] of [
+  ['STALE_REVISION', (b) => { b.state.summary = '用户的新正文'; b.state.revision = b.api.collabWorkspaceRevision(b.state) }],
+  ['USER_EDITING', (b) => { b.state.boxEditing = true }],
+  ['STALE_FIELD', (_, a) => { a.edits[0].expectedVersion = 'old' }],
+  ['STALE_SETTINGS', (_, a) => { a.settingsVersion = 'old' }],
+  ['BOX_OUT_OF_BOUNDS', (_, a) => { a.update[2].x = 1180 }],
+  ['INVALID_BOX_INDEX', (_, a) => { a.update[1].index = 28 }],
+]) test('corrected merge still checks: ' + code, async t => {
+  const { call, b, plan, fix, answer } = await repairFixture(t)
+  if (code !== 'STALE_REVISION' && code !== 'USER_EDITING') change(b, plan)
+  const res = await call('apply_patch', plan)
+  if (code === 'STALE_REVISION' || code === 'USER_EDITING') change(b)
+  const before = structuredClone(b.state)
+  const pending = call('repair_patch', fix(res))
+  await answer()
+  const ack = await pending
+  assert.equal(ack.error?.code, code)
+  assert(!ack.repairId)
+  assert.deepEqual(b.state, before)
+  assert.equal(b.undo.length, 0)
+  assert.equal((await call('repair_patch', fix(res))).error.code, 'REPAIR_UNAVAILABLE')
+})
+
+test('no plan for unidentified, oversized, offline, unauthorized, or wrong-instance calls', async t => {
+  const { plan, call, bridge, beat } = await repairFixture(t)
+  assert(!(await call('apply_patch', plan, {})).repairId)
+  assert(!(await call('apply_patch', { ...plan, instanceId: 'other' })).repairId)
+  const big = structuredClone(plan)
+  big.edits[0].newText = '大'.repeat(190000)
+  assert(!(await call('apply_patch', big)).repairId)
+  bridge.poll({ ...beat, canWrite: false })
+  assert(!(await call('apply_patch', plan)).repairId)
+  bridge.unregister(beat)
+  assert(!(await call('apply_patch', plan)).repairId)
+})
+
+test('five unsuccessful corrections cannot extend the plan indefinitely', async t => {
+  const { call, plan, fix, bridge, beat } = await repairFixture(t)
+  let res = await call('apply_patch', plan)
+  for (let i = 5; i > 0; i--) {
+    assert.equal(res.remaining, i)
+    res = await call('repair_patch', { ...fix(res), valueJson: '["a","b","c","d","e","f"]' })
+  }
+  assert.equal(res.applied, false)
+  assert(!res.repairId)
+  assert.deepEqual(bridge.poll(beat).commands, [])
+})
+
+test('lost ACK does not allow a second dispatch', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  const { call, plan, fix, bridge, beat } = await repairFixture(t)
+  const args = fix(await call('apply_patch', plan))
+  const pending = call('repair_patch', args)
+  assert.equal(bridge.poll(beat).commands.length, 1)
+  t.mock.timers.tick(12001)
+  assert.equal((await pending).error.code, 'RESULT_UNKNOWN')
+  assert.equal((await call('repair_patch', args)).error.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(bridge.poll(beat).commands, [])
+})
+
+test('only four plans across agents, with the newest plan per agent still isolated', async t => {
+  const { call, plan, fix, answer } = await repairFixture(t)
+  const owners = Array.from({ length: 5 }, (_, i) => ({ agent: { id: 'session-' + i } }))
+  const results = []
+  for (const owner of owners) results.push(await call('apply_patch', plan, owner))
+  assert.equal(new Set(results.map(r => r.repairId)).size, 5)
+  assert.equal((await call('repair_patch', fix(results[0]), owners[0])).error.code, 'REPAIR_UNAVAILABLE')
+  assert.equal((await call('repair_patch', fix(results[1]), owners[2])).error.code, 'REPAIR_UNAVAILABLE')
+  const pending = call('repair_patch', fix(results[1]), owners[1])
+  await answer()
+  assert((await pending).verified)
+})
+
+test('repair: whole layout and additions use list positions, never the canvas index', async t => {
+  const { b, before, plan, call, answer } = await repairFixture(t)
+  for (const group of ['boxes', 'add']) {
+    const args = group === 'boxes' ? await newCard(b) : await prepare(b)
+    args[group][0].palette = plan.update[0].palette
+    const failed = await call('apply_patch', args)
+    assert.equal(failed.errors[0].path, group + '[0].palette')
+    const pending = call('repair_patch', { repairId: failed.repairId, path: failed.errors[0].path, valueJson: '["#112233"]' })
+    await answer()
+    assert((await pending).verified)
+    const frame = group === 'boxes' ? b.state.boxes[0] : b.state.boxes.at(-1)
+    assert.equal(frame.metadata.palette[0], '#112233')
+    b.api.undoLastAgentChange()
+    assert.deepEqual(structuredClone(b.state), before)
+  }
+})
+
+test('repair: abort before delivery does not issue another ticket or leak a command', async t => {
+  const { bridge, beat, exec, plan, call, fix } = await repairFixture(t)
+  const args = fix(await call('apply_patch', plan))
+  const controller = new AbortController()
+  const pending = call('repair_patch', args, { ...exec, signal: controller.signal })
+  controller.abort()
+  await assert.rejects(pending, { code: 'TOOL_CANCELLED' })
+  assert.equal((await call('repair_patch', args)).error.code, 'REPAIR_UNAVAILABLE')
+  assert.deepEqual(bridge.poll(beat).commands, [])
 })
