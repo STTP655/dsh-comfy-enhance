@@ -23,7 +23,7 @@ const ALBUM_LIMIT = 24
 const ALBUM_CACHE_MS = 2000
 const PREFIX = '/plugin/comfy-status'
 
-export const inject = ['webServer', 'llm', 'agentDefaultModel']
+export const inject = ['webServer', 'llm', 'agentDefaultModel', 'tools']
 
 /** Fetch JSON with a hard timeout; surfaces HTTP and network failures alike. */
 async function getJSON(url) {
@@ -782,6 +782,29 @@ function albumItem(promptId, entry) {
   return { id: promptId, ...summary, images, meta: workflow }
 }
 
+/**
+ * Collapse history entries whose image URL is identical. ComfyUI can retain
+ * several prompt ids that point at the same output filename; keeping the first
+ * (newest-first input) preserves metadata for the file actually on disk and
+ * gives every gallery row a unique URL.
+ */
+export function dedupeAlbumItems(items) {
+  const seen = new Set()
+  const out = []
+  for (const item of Array.isArray(items) ? items : []) {
+    if (!item || !Array.isArray(item.images)) continue
+    const images = []
+    for (const image of item.images) {
+      const url = image && typeof image.url === 'string' ? image.url : ''
+      if (!url || seen.has(url)) continue
+      seen.add(url)
+      images.push(image)
+    }
+    if (images.length > 0) out.push(Object.assign({}, item, { images }))
+  }
+  return out
+}
+
 /** Newest-first gallery of history entries that produced an image, plus whatever is running now. */
 async function buildAlbum(baseUrl) {
   const [history, queue] = await Promise.all([
@@ -789,10 +812,11 @@ async function buildAlbum(baseUrl) {
     getJSON(`${baseUrl}/queue`).catch(() => null),
   ])
 
-  const items = Object.entries(history || {})
+  const sorted = Object.entries(history || {})
     .map(([id, entry]) => albumItem(id, entry))
     .filter((item) => item.images.length > 0)
     .sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0))
+  const items = dedupeAlbumItems(sorted)
 
   // A running prompt is queued as [number, prompt_id, prompt, extra_data, outputs];
   // the same node graph the history carries, so the same extraction applies.

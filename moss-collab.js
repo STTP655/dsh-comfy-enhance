@@ -1,0 +1,1419 @@
+/**
+ * MOSS workspace collaboration bridge (v1).
+ *
+ * The browser remains the only source of truth. This module keeps only an
+ * in-memory command queue: the host asks the bound workbench for a snapshot or
+ * sends a validated edit command, and the browser returns an acknowledged
+ * result. No full workspace state is continuously mirrored to disk or memory.
+ */
+
+import { createHash } from 'node:crypto'
+import { mkdir, stat, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { homedir } from 'node:os'
+
+export const MOSS_COLLAB_POLL_MS = 350
+export const MOSS_COLLAB_TTL_MS = 4500
+export const MOSS_COLLAB_COMMAND_TIMEOUT_MS = 12000
+const COMMAND_KEEP_MS = 60000
+const MAX_WAIT_MS = 120000
+const WAIT_SCHEMA = { type: 'integer', minimum: 0, maximum: MAX_WAIT_MS, description: '等成图传 120000；0 立即返回。超时只用原 generation.id 查进度，勿重提。' }
+const PATCH_SETTINGS = ['steps', 'cfg', 'seed', 'seedMode', 'sampler', 'scheduler', 'unet', 'clip', 'vae']
+const MAX_STAGE_BYTES = 64 * 1024 * 1024
+const STAGE_CACHE_DIR = join(homedir(), '.dsh', 'comfy-enhance', 'moss-agent-cache')
+
+const READ_PARTS = [
+  'stage',
+  'canvas',
+  'prompt.summary',
+  'prompt.negative',
+  'prompt.boxes',
+  'prompt.preset',
+  'prompt.outline',
+  'prompt.blocks',
+  'prompt.search',
+  'settings.generation',
+  'settings.assistant',
+  'prompts',
+  'settings',
+  'all',
+]
+const SETTING_KEYS = ['steps', 'cfg', 'sampler', 'scheduler', 'seed', 'seedMode', 'unet', 'clip', 'vae', 'loras']
+
+function codedError(code, message) {
+  const error = new Error(message)
+  error.code = code
+  // Marks an expected, model-actionable tool failure. Unexpected runtime
+  // exceptions keep propagating to DSH as real execution failures.
+  error.toolError = true
+  return error
+}
+
+const RETRYABLE_TOOL_ERRORS = new Set([
+  'NO_ACTIVE_COLLAB', 'COLLAB_OFFLINE', 'COLLAB_CLOSED', 'COMMAND_NOT_DELIVERED',
+  'WRITE_NOT_AUTHORIZED', 'GENERATION_NOT_AUTHORIZED', 'READ_REVOKED', 'PERMISSION_REVOKED',
+  'GENERATION_REVOKED', 'BINDING_CHANGED', 'AI_BUSY', 'USER_EDITING', 'GENERATION_BUSY',
+  'CANCEL_FAILED',
+])
+
+/** Keep expected tool failures readable to the model as data, including code. */
+function structuredToolFailure(error) {
+  const envelope = {
+    ok: false,
+    error: {
+      code: error.code,
+      message: error.message,
+      retryable: RETRYABLE_TOOL_ERRORS.has(error.code),
+    },
+    capturedAt: Date.now(),
+  }
+  if (isObject(error.details)) envelope.error.details = error.details
+  return envelope
+}
+
+/**
+ * DSH validates a tool's raw execute() value BEFORE output.render runs. Its
+ * lossless-JSON contract rejects nested undefined, non-finite numbers and -0.
+ * Normalize only at the tool boundary; values such as NaN/Infinity become
+ * null, -0 becomes 0, bigint becomes a decimal string and undefined object
+ * properties are omitted (undefined array items become null), exactly as JSON
+ * transport does. The workbench state itself is never modified here.
+ */
+export function toLosslessJson(value) {
+  const text = JSON.stringify(value, (_key, item) => {
+    if (typeof item === 'bigint') return item.toString()
+    if (typeof item === 'number' && !Number.isFinite(item)) return null
+    if (Object.is(item, -0)) return 0
+    return item
+  })
+  return text === undefined ? null : JSON.parse(text)
+}
+
+/** Bounded, JSON-safe diagnostics for an unexpected tool return value. */
+function describeRawValue(value) {
+  if (value === undefined) return { kind: 'undefined' }
+  if (value === null) return { kind: 'null' }
+  if (Array.isArray(value)) {
+    return { kind: 'array', length: value.length, keys: Object.keys(value).slice(0, 20) }
+  }
+  if (typeof value !== 'object') {
+    let preview = ''
+    try { preview = String(value).slice(0, 300) } catch { preview = '[unprintable]' }
+    return { kind: typeof value, preview }
+  }
+  let keys = []
+  let preview = ''
+  let prototype = ''
+  try { keys = Object.keys(value).slice(0, 30) } catch { keys = ['[unreadable]'] }
+  try { prototype = Object.prototype.toString.call(value).slice(0, 80) } catch { prototype = '[unreadable]' }
+  try { preview = JSON.stringify(value).slice(0, 600) } catch (error) { preview = '[unserializable: ' + String((error && error.message) || error).slice(0, 120) + ']' }
+  return { kind: 'object', prototype, keys, preview }
+}
+
+function isObject(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
+function normalizeGeneration(value) {
+  const number = Number(value)
+  return Number.isSafeInteger(number) && number >= 0 ? number : String(value || '')
+}
+
+/**
+ * Create the in-memory coordinator. Exported for deterministic tests; one
+ * instance is created per plugin host process.
+ */
+export function createMossCollabBridge(options = {}) {
+  const pollTtlMs = Number(options.pollTtlMs) > 0 ? Number(options.pollTtlMs) : MOSS_COLLAB_TTL_MS
+  const commandTimeoutMs =
+    Number(options.commandTimeoutMs) > 0 ? Number(options.commandTimeoutMs) : MOSS_COLLAB_COMMAND_TIMEOUT_MS
+  let active = null
+  let sequence = 0
+  const commands = new Map()
+  const now = () => Date.now()
+
+  function clearWaiter(command) {
+    if (!command.waiter) return
+    clearTimeout(command.waiter.timer)
+    if (command.waiter.signal && command.waiter.onAbort) {
+      try {
+        command.waiter.signal.removeEventListener('abort', command.waiter.onAbort)
+      } catch {
+        // The signal already belonged to a finished call.
+      }
+    }
+    command.waiter = null
+  }
+
+  function failCommand(command, code, message) {
+    clearWaiter(command)
+    if (command.status !== 'done' && command.status !== 'failed') command.status = 'failed'
+    command.waiter = null
+    command.error = { code, message }
+  }
+
+  function rejectWaiter(command, code, message) {
+    const waiter = command.waiter
+    clearWaiter(command)
+    if (waiter) {
+      const error = codedError(code, message)
+      waiter.reject(error)
+    }
+    command.waiter = null
+  }
+
+  function invalidateCommands(reason, filter = () => true) {
+    for (const command of commands.values()) {
+      if (command.status === 'done' || command.status === 'failed' || command.status === 'unknown') continue
+      if (!filter(command)) continue
+      const waiter = command.waiter
+      clearWaiter(command)
+      command.status = 'failed'
+      command.error = { code: reason, message: failureMessage(reason, command.kind) }
+      command.finishedAt = now()
+      if (waiter) waiter.reject(codedError(reason, command.error.message))
+    }
+  }
+
+  function failureMessage(code, kind) {
+    if (code === 'COLLAB_CLOSED') return '用户已关闭 MOSS 工作台的 Agent 协作，命令未继续执行。'
+    if (code === 'BINDING_CHANGED') return '工作流或工作台加载状态已改变，旧命令已取消。'
+    if (code === 'PERMISSION_REVOKED') return '用户已撤回工作台的 Agent 修改权限，命令已取消。'
+    if (code === 'READ_REVOKED') return '用户已撤回工作台的 Agent 读取权限，命令已取消。'
+    if (code === 'GENERATION_REVOKED') return '用户已关闭工作台的 Agent 生图权限，生成命令已取消。'
+    if (code === 'COLLAB_OFFLINE') return 'MOSS 工作台页面已断开连接（可能已刷新、休眠或关闭）。'
+    return kind === 'read' ? '读取未完成。' : '修改未执行。'
+  }
+
+  function activeLive(at) {
+    return Boolean(active && at - active.lastSeen <= pollTtlMs)
+  }
+
+  /** Browser heartbeat + command pickup. Browser is the authority for execution. */
+  function poll(input = {}) {
+    const at = now()
+    const instanceId = typeof input.instanceId === 'string' ? input.instanceId.trim() : ''
+    const sessionId = typeof input.sessionId === 'string' ? input.sessionId.trim() : ''
+    const workflowFile = typeof input.workflowFile === 'string' ? input.workflowFile : ''
+    const loadGeneration = typeof input.loadGeneration === 'string' ? input.loadGeneration : String(input.loadGeneration || '')
+    if (!instanceId || !sessionId) return { ok: false, code: 'BAD_BINDING', error: '缺少工作台连接标识' }
+    const ackIds = []
+    // Acknowledge completed work first. The browser may have applied a command
+    // just before the user revoked permission or switched workflow; the tool
+    // must receive that real outcome rather than a misleading "not executed".
+    if (Array.isArray(input.completed)) {
+      for (const item of input.completed.slice(0, 50)) {
+        if (!item || typeof item.id !== 'string') continue
+        const command = commands.get(item.id)
+        if (!command || command.instanceId !== instanceId) continue
+        if (command.status === 'pending') {
+          // A result arriving before delivery is not trusted as a fresh reply.
+          continue
+        }
+        if (command.status !== 'done' && command.status !== 'failed') {
+          const waiter = command.waiter
+          clearWaiter(command)
+          command.status = item.ok === true ? 'done' : 'failed'
+          command.result = item.ok === true ? item.result : undefined
+          command.error = item.ok === true
+            ? null
+            : {
+                code: String((item.error && item.error.code) || 'BROWSER_ERROR'),
+                message: String((item.error && item.error.message) || '工作台拒绝了命令'),
+              }
+          command.finishedAt = at
+          if (waiter) {
+            if (item.ok === true) waiter.resolve(command.result)
+            else waiter.reject(codedError(command.error.code, command.error.message))
+          }
+        }
+        ackIds.push(item.id)
+      }
+    }
+    if (!activeLive(at) && active) {
+      active = null
+      invalidateCommands('COLLAB_OFFLINE')
+    }
+    if (active && active.instanceId !== instanceId) {
+      return {
+        ok: false,
+        code: 'ANOTHER_WORKBENCH',
+        error: '另一个标签页正在使用 Agent 协作；请先在那里关闭，或等待旧页面超时。',
+      }
+    }
+    const canRead = input.canRead === true || input.canWrite === true
+    const canWrite = input.canWrite === true
+    const canGenerate = canWrite && input.canGenerate === true
+    const previous = active
+    const bindingChanged =
+      previous &&
+      (previous.workflowFile !== workflowFile ||
+        previous.loadGeneration !== loadGeneration)
+    if (bindingChanged) {
+      invalidateCommands('BINDING_CHANGED')
+    } else if (previous && previous.canWrite && !canWrite) {
+      invalidateCommands('PERMISSION_REVOKED', (command) => command.kind !== 'read')
+    }
+    if (previous && previous.canRead && !canRead) {
+      invalidateCommands('READ_REVOKED')
+    }
+    if (previous && previous.canGenerate && !canGenerate) {
+      invalidateCommands('GENERATION_REVOKED', (command) =>
+        command.kind === 'generate' || command.kind === 'generation_status' || command.kind === 'cancel_generation' || command.kind === 'generation_lookup')
+    }
+    active = {
+      instanceId,
+      sessionId,
+      workflowFile,
+      loadGeneration,
+      canRead,
+      canWrite,
+      canGenerate,
+      connectedAt: previous && !bindingChanged ? previous.connectedAt : at,
+      lastSeen: at,
+    }
+
+    const deliver = []
+    for (const command of commands.values()) {
+      if (command.status !== 'pending') continue
+      if (
+        command.instanceId !== instanceId ||
+        command.sessionId !== sessionId ||
+        command.workflowFile !== workflowFile ||
+        command.loadGeneration !== loadGeneration
+      ) continue
+      command.status = 'delivered'
+      command.deliveredAt = at
+      deliver.push({
+        id: command.id,
+        instanceId: command.instanceId,
+        sessionId: command.sessionId,
+        workflowFile: command.workflowFile,
+        loadGeneration: command.loadGeneration,
+        kind: command.kind,
+        args: command.args,
+      })
+    }
+
+    for (const [id, command] of commands) {
+      if (at - command.createdAt > COMMAND_KEEP_MS) commands.delete(id)
+    }
+    return {
+      ok: true,
+      commands: deliver,
+      ackIds,
+      canRead,
+      canWrite,
+      canGenerate,
+      serverTime: at,
+    }
+  }
+
+  function unregister(input = {}) {
+    const instanceId = typeof input.instanceId === 'string' ? input.instanceId.trim() : ''
+    if (active && active.instanceId === instanceId) {
+      invalidateCommands('COLLAB_CLOSED')
+      active = null
+    }
+    return { ok: true }
+  }
+
+  /** Queue a read or edit and wait for the browser's ACK. */
+  function dispatch(kind, args, agent, execOptions = {}) {
+    const at = now()
+    if (!active || !activeLive(at) || !active.canRead) {
+      return Promise.reject(
+        codedError(
+          'NO_ACTIVE_COLLAB',
+          'MOSS 工作台当前没有开启 Agent 读取权限，或工作台页面不在线。请用户打开 MOSS Image 工作台右侧的「Agent 协作」，开启读取/可读写权限。',
+        ),
+      )
+    }
+    const generationKind = kind === 'generate' || kind === 'generation_status' || kind === 'cancel_generation' || kind === 'generation_lookup'
+    if (generationKind && !active.canGenerate) {
+      return Promise.reject(
+        codedError(
+          'GENERATION_NOT_AUTHORIZED',
+          'MOSS 工作台当前没有开启 Agent 生图权限。请用户在工作台右侧「Agent 协作」保持「可读写」，并打开「允许 Agent 生图」后再试。',
+        ),
+      )
+    }
+    if (kind !== 'read' && !generationKind && !active.canWrite) {
+      return Promise.reject(
+        codedError(
+          'WRITE_NOT_AUTHORIZED',
+          'MOSS 工作台当前只允许读取，没有修改权限。请用户在「Agent 协作」中切换到「可读写」并先读取最新版本。',
+        ),
+      )
+    }
+    const command = {
+      id: `moss-cmd-${++sequence}-${at.toString(36)}`,
+      kind,
+      args: isObject(args) ? args : {},
+      instanceId: active.instanceId,
+      sessionId: active.sessionId,
+      workflowFile: active.workflowFile,
+      loadGeneration: active.loadGeneration,
+      status: 'pending',
+      createdAt: at,
+    }
+    commands.set(command.id, command)
+    const signal = execOptions.signal
+    return new Promise((resolve, reject) => {
+      const waiter = { resolve, reject, signal: null, onAbort: null, timer: null }
+      command.waiter = waiter
+      waiter.timer = setTimeout(() => {
+        if (command.status === 'pending') {
+          command.status = 'failed'
+          command.error = {
+            code: 'COMMAND_NOT_DELIVERED',
+            message: 'MOSS 工作台没有按时收到命令；可能未打开、已刷新或页面休眠。没有证据表明修改已经发生。',
+          }
+          rejectWaiter(command, command.error.code, command.error.message)
+        } else if (command.status === 'delivered') {
+          command.status = 'unknown'
+          command.error = {
+            code: 'RESULT_UNKNOWN',
+            message: '命令已送达工作台，但未在时限内收到结果。请重新读取当前状态核对；不要盲目重放修改。',
+          }
+          rejectWaiter(command, command.error.code, command.error.message)
+        }
+      }, commandTimeoutMs)
+      if (signal) {
+        if (signal.aborted) {
+          command.status = 'failed'
+          rejectWaiter(command, 'TOOL_CANCELLED', '工具调用已取消，命令未继续等待。')
+          return
+        }
+        waiter.signal = signal
+        waiter.onAbort = () => {
+          if (command.status === 'pending') {
+            command.status = 'failed'
+            rejectWaiter(command, 'TOOL_CANCELLED', '工具调用已取消，命令尚未送达工作台。')
+          } else if (command.status === 'delivered') {
+            command.status = 'unknown'
+            rejectWaiter(command, 'RESULT_UNKNOWN', '工具调用已取消，但命令可能已送达工作台；请重新读取核对。')
+          }
+        }
+        signal.addEventListener('abort', waiter.onAbort, { once: true })
+      }
+    })
+  }
+
+  function dispose() {
+    if (active) {
+      invalidateCommands('COLLAB_CLOSED')
+      active = null
+    }
+  }
+
+  return { poll, unregister, dispatch, dispose }
+}
+
+/** Validate the lightweight tool arguments before sending them to the browser. */
+// Reuse the single-operation validators. No subcommand is dispatched here:
+// the browser will check the entire plan against one live revision before writing.
+function validateWorkspacePatch(args) {
+  const { instanceId, expectedRevision, edits = [], add = [], update = [], remove = [], settings = [], settingsVersion = '' } = args
+  if (typeof instanceId !== 'string' || !instanceId || typeof expectedRevision !== 'string' || !expectedRevision || expectedRevision.length > 200) {
+    throw codedError('INVALID_ARGS', '需要当前 instanceId 和 expectedRevision。')
+  }
+  if (![edits, add, update, remove, settings].every(Array.isArray) || settings.length > PATCH_SETTINGS.length) {
+    throw codedError('INVALID_ARGS', 'edits/add/update/remove/settings 必须是数组，设置项不可重复。')
+  }
+  const plan = { instanceId, expectedRevision }
+  if (edits.length) plan.edits = validateAgentArgs('edit_prompt', { instanceId, edits }).edits
+  if (add.length + update.length + remove.length) {
+    const boxes = validateAgentArgs('update_boxes', { instanceId, expectedRevision, add, update, remove })
+    plan.boxes = { add: boxes.add, update: boxes.update, remove: boxes.remove }
+  }
+  if (settings.length) {
+    const changes = {}
+    for (const item of settings) {
+      if (!isObject(item) || !PATCH_SETTINGS.includes(item.key) || Object.hasOwn(changes, item.key) || typeof item.value !== 'string') {
+        throw codedError('INVALID_SETTING', '设置必须是唯一的 key 和字符串 value。')
+      }
+      const { key, value } = item
+      if (['steps', 'cfg', 'seed'].includes(key)) {
+        if (!/^\d+(?:\.\d+)?$/.test(value)) throw codedError('INVALID_SETTING', key + ' 需要十进制数。')
+        changes[key] = Number(value)
+      } else changes[key] = value
+    }
+    plan.changes = validateAgentArgs('update_settings', { instanceId, expectedVersion: settingsVersion, changes }).changes
+    plan.settingsVersion = settingsVersion
+  }
+  if (!plan.edits && !plan.boxes && !plan.changes) throw codedError('INVALID_ARGS', '至少要有一项修改。')
+  return plan
+}
+
+export function validateAgentArgs(kind, args) {
+  if (!isObject(args)) throw codedError('INVALID_ARGS', '工具参数必须是对象。')
+  if (kind === 'apply_patch') return validateWorkspacePatch(args)
+  if (kind === 'read') {
+    if (!Array.isArray(args.parts) || args.parts.length === 0) {
+      throw codedError('INVALID_ARGS', 'parts 必须是非空数组。')
+    }
+    if (args.parts.length > 20) throw codedError('INVALID_ARGS', 'parts 一次最多读取 20 项。')
+    for (const part of args.parts) {
+      if (typeof part !== 'string' || !READ_PARTS.includes(part)) {
+        throw codedError('INVALID_ARGS', '不支持的读取项：' + String(part) + '。可用值：' + READ_PARTS.join('、'))
+      }
+    }
+    if (args.parts.includes('prompt.search')) {
+      if (typeof args.query !== 'string' || !args.query.trim()) {
+        throw codedError('INVALID_ARGS', '读取 prompt.search 时必须提供非空 query。')
+      }
+      if (args.query.length > 500) throw codedError('INVALID_ARGS', 'query 太长（最多 500 字符）。')
+    }
+    if (args.parts.includes('prompt.blocks')) {
+      if (!Array.isArray(args.blockKeys) || args.blockKeys.length === 0 || args.blockKeys.length > 20) {
+        throw codedError('INVALID_ARGS', '读取 prompt.blocks 时，blockKeys 应为 1–20 个来自 prompt.outline 的段标识（如 summary:1）。')
+      }
+      if (args.blockKeys.some((key) => typeof key !== 'string' || !/^(summary|negative):\d+$/.test(key))) {
+        throw codedError('INVALID_ARGS', 'blockKeys 格式只能是 summary:1 或 negative:2；请先读取 prompt.outline。')
+      }
+    }
+    const { boxIndices = [], known = [] } = args
+    if (!Array.isArray(boxIndices) || boxIndices.length > 200 || boxIndices.some(i => !Number.isInteger(i) || i < 1 || i > 200)
+      || (boxIndices.length && !args.parts.some(p => ['prompt.boxes', 'prompts', 'all'].includes(p)))) {
+      throw codedError('INVALID_ARGS', 'boxIndices 仅用于读取画框，传 1–200 的索引数组；[] 取全部。')
+    }
+    if (!Array.isArray(known) || known.length > 20 || known.some(tag => typeof tag !== 'string' || !/^[a-f0-9]{24}$/.test(tag))) {
+      throw codedError('INVALID_ARGS', 'known 只接受上次读取的 tags 值；首次传 []。')
+    }
+    // Filtering and diffing are presentation-only. Never pass hints to the board.
+    const clean = { parts: [...args.parts] }
+    if (args.parts.includes('prompt.search')) clean.query = args.query
+    if (args.parts.includes('prompt.blocks')) clean.blockKeys = [...args.blockKeys]
+    return clean
+  }
+  if (kind === 'edit_prompt') {
+    if (typeof args.instanceId !== 'string' || !args.instanceId) {
+      throw codedError('INVALID_ARGS', 'edit_prompt 需要提供由 moss_workbench_read 返回的 instanceId。')
+    }
+    if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 20) {
+      throw codedError('INVALID_ARGS', 'edits 应为 1–20 项替换操作。')
+    }
+    for (const edit of args.edits) {
+      if (!isObject(edit)) throw codedError('INVALID_ARGS', '每项 edit 必须是对象。')
+      if (edit.field !== 'summary' && edit.field !== 'negative') {
+        throw codedError('INVALID_ARGS', '第一版只允许修改 summary（整图描述）或 negative（负面词）正文；画框和预设暂不可写。')
+      }
+      if (typeof edit.expectedVersion !== 'string' || !edit.expectedVersion) {
+        throw codedError('INVALID_ARGS', '每项 edit 必须带 expectedVersion（来自对应字段的读取结果）。')
+      }
+      if (typeof edit.oldText !== 'string' || !edit.oldText.length) {
+        throw codedError('INVALID_ARGS', 'oldText 必须是非空字符串。')
+      }
+      if (typeof edit.newText !== 'string') throw codedError('INVALID_ARGS', 'newText 必须是字符串。')
+      if (edit.newText === edit.oldText) throw codedError('INVALID_ARGS', 'newText 与 oldText 相同，没有修改可提交。')
+      if (edit.newText.length > 200000) throw codedError('INVALID_ARGS', 'newText 过长（最多 200000 字符）。')
+    }
+    return { instanceId: args.instanceId, edits: args.edits.map((edit) => ({ ...edit })) }
+  }
+  if (kind === 'update_settings') {
+    if (typeof args.instanceId !== 'string' || !args.instanceId) {
+      throw codedError('INVALID_ARGS', 'update_settings 需要提供由 moss_workbench_read 返回的 instanceId。')
+    }
+    if (typeof args.expectedVersion !== 'string' || !args.expectedVersion) {
+      throw codedError('INVALID_ARGS', 'update_settings 需要 expectedVersion（来自 settings.generation 的 version）。')
+    }
+    if (!isObject(args.changes)) throw codedError('INVALID_ARGS', 'changes 必须是对象。')
+    const keys = Object.keys(args.changes)
+    if (keys.length === 0 || keys.length > 10) throw codedError('INVALID_ARGS', 'changes 必须有 1–10 个允许的生成设置字段。')
+    for (const key of keys) {
+      if (!SETTING_KEYS.includes(key)) {
+        throw codedError('INVALID_ARGS', '只允许调整 steps、cfg、sampler、scheduler、seedMode、seed、unet、clip、vae、loras；固定词预设或接口设置不可写。')
+      }
+    }
+    const changes = { ...args.changes }
+    if ('steps' in changes && (!Number.isInteger(changes.steps) || changes.steps < 1 || changes.steps > 100)) {
+      throw codedError('INVALID_SETTING', 'steps 必须是 1–100 的整数。')
+    }
+    if ('cfg' in changes && (typeof changes.cfg !== 'number' || !Number.isFinite(changes.cfg) || changes.cfg < 0 || changes.cfg > 30)) {
+      throw codedError('INVALID_SETTING', 'cfg 必须是 0–30 之间的数字。')
+    }
+    if ('sampler' in changes && (typeof changes.sampler !== 'string' || !changes.sampler.trim() || changes.sampler.length > 200)) {
+      throw codedError('INVALID_SETTING', 'sampler 必须是非空字符串。')
+    }
+    if ('scheduler' in changes && (typeof changes.scheduler !== 'string' || !changes.scheduler.trim() || changes.scheduler.length > 200)) {
+      throw codedError('INVALID_SETTING', 'scheduler 必须是非空字符串。')
+    }
+    if ('seedMode' in changes && changes.seedMode !== 'fixed' && changes.seedMode !== 'random') {
+      throw codedError('INVALID_SETTING', "seedMode 只能是 'fixed' 或 'random'。")
+    }
+    if ('seed' in changes && (!Number.isSafeInteger(changes.seed) || changes.seed < 0 || changes.seed > 9007199254740991)) {
+      throw codedError('INVALID_SETTING', 'seed 必须是非负安全整数。')
+    }
+    for (const key of ['unet', 'clip', 'vae']) {
+      if (key in changes && (typeof changes[key] !== 'string' || !changes[key].trim() || changes[key].length > 1000)) {
+        throw codedError('INVALID_SETTING', key + ' 必须是非空模型文件名。')
+      }
+      if (key in changes) changes[key] = changes[key].trim()
+    }
+    if ('loras' in changes) {
+      if (!Array.isArray(changes.loras) || changes.loras.length > 4) {
+        throw codedError('INVALID_SETTING', 'loras 必须是最多 4 项的数组。')
+      }
+      changes.loras = changes.loras.map((item, index) => {
+        if (!isObject(item)) throw codedError('INVALID_SETTING', 'loras[' + index + '] 必须是 { name, strength } 对象。')
+        if (typeof item.name !== 'string' || !item.name.trim() || item.name.length > 1000) throw codedError('INVALID_SETTING', 'loras[' + index + '].name 必须是非空 LoRA 文件名。')
+        if (typeof item.strength !== 'number' || !Number.isFinite(item.strength) || item.strength < 0 || item.strength > 2) throw codedError('INVALID_SETTING', 'loras[' + index + '].strength 必须是 0–2 之间的数字。')
+        return { name: item.name.trim(), strength: item.strength }
+      })
+    }
+    return { instanceId: args.instanceId, expectedVersion: args.expectedVersion, changes }
+  }
+  if (kind === 'update_canvas') {
+    if (typeof args.instanceId !== 'string' || !args.instanceId) {
+      throw codedError('INVALID_ARGS', 'update_canvas 需要提供由 moss_workbench_read 返回的 instanceId。')
+    }
+    if (typeof args.expectedRevision !== 'string' || !args.expectedRevision || args.expectedRevision.length > 200) {
+      throw codedError('INVALID_ARGS', 'update_canvas 需要 expectedRevision（来自 moss_workbench_read 顶层 revision）。')
+    }
+    const clean = { instanceId: args.instanceId, expectedRevision: args.expectedRevision }
+    if (args.ratio !== undefined) {
+      if (typeof args.ratio !== 'string' || !/^\d+:\d+$/.test(args.ratio) || args.ratio.length > 30) {
+        throw codedError('INVALID_ARGS', 'ratio 必须是纯比例标识，如 "2:3"（不要附中文/英文显示名）；先用 moss_workbench_read({parts:["canvas"]}) 查看 availableRatios。')
+      }
+      clean.ratio = args.ratio
+    }
+    if (args.megapixels !== undefined) {
+      if (typeof args.megapixels !== 'number' || !Number.isFinite(args.megapixels) || args.megapixels < 0.1 || args.megapixels > 16) {
+        throw codedError('INVALID_ARGS', 'megapixels 必须是 0.1–16 之间的数字（百万像素；与工作台界面 MP 输入一致）。')
+      }
+      clean.megapixels = args.megapixels
+    }
+    if (clean.ratio === undefined && clean.megapixels === undefined) {
+      throw codedError('INVALID_ARGS', '至少要提供 ratio 或 megapixels 之一；两者都省略不会修改画布。')
+    }
+    return clean
+  }
+  if (kind === 'update_boxes') {
+    if (typeof args.instanceId !== 'string' || !args.instanceId) throw codedError('INVALID_ARGS', 'update_boxes 需要 moss_workbench_read 返回的 instanceId。')
+    if (typeof args.expectedRevision !== 'string' || !args.expectedRevision || args.expectedRevision.length > 200) {
+      throw codedError('INVALID_ARGS', 'update_boxes 需要 expectedRevision；画框索引与坐标都以该 revision 的读取结果为准。')
+    }
+    const arrays = {}
+    for (const key of ['add', 'update', 'remove']) {
+      if (!Array.isArray(args[key])) throw codedError('INVALID_ARGS', key + ' 必须是数组；无操作时传 []。')
+      if (args[key].length > 50) throw codedError('INVALID_ARGS', key + ' 一次最多 50 项。')
+      arrays[key] = args[key]
+    }
+    const checkBox = (box, index, updating) => {
+      const label = (updating ? 'update' : 'add') + '[' + index + ']'
+      if (!isObject(box)) throw codedError('INVALID_ARGS', label + ' 必须是对象。')
+      const allowed = ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette', ...(updating ? ['index'] : [])]
+      if (Object.keys(box).some((key) => !allowed.includes(key))) throw codedError('INVALID_ARGS', label + ' 包含未知字段。')
+      if (updating && (!Number.isSafeInteger(box.index) || box.index < 1)) throw codedError('INVALID_ARGS', label + '.index 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
+      if (box.kind !== 'object' && box.kind !== 'character' && box.kind !== 'text') throw codedError('INVALID_ARGS', label + '.kind 只能是 object、character 或 text。')
+      for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
+        if (!Number.isSafeInteger(box[key])) throw codedError('INVALID_ARGS', label + '.' + key + ' 必须是整数（画布像素/角度）。')
+      }
+      if (box.x < 0 || box.y < 0 || box.x > 100000 || box.y > 100000) throw codedError('INVALID_ARGS', label + ' 的 x/y 超出合理范围（不能为负）。')
+      if (box.width < 16 || box.height < 16 || box.width > 100000 || box.height > 100000) throw codedError('INVALID_ARGS', label + ' 的 width/height 必须为至少 16 像素的整数。')
+      if (box.rotation < -360 || box.rotation > 360) throw codedError('INVALID_ARGS', label + '.rotation 必须在 -360 到 360 度之间。')
+      if (typeof box.desc !== 'string' || typeof box.text !== 'string' || box.desc.length > 20000 || box.text.length > 20000) {
+        throw codedError('INVALID_ARGS', label + ' 的 desc/text 必须是字符串，各最多 20000 字符。')
+      }
+      if (box.kind !== 'text' && box.text !== '') throw codedError('INVALID_ARGS', label + ' 为 object/character 时请用 desc，text 必须为空字符串。')
+      if (!Array.isArray(box.palette) || box.palette.length > 5 || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
+        throw codedError('INVALID_ARGS', label + '.palette 必须是最多 5 个字符串的数组。')
+      }
+      const copy = { kind: box.kind, x: box.x, y: box.y, width: box.width, height: box.height, desc: box.desc, text: box.text, rotation: box.rotation, palette: [...box.palette] }
+      if (updating) copy.index = box.index
+      return copy
+    }
+    const add = arrays.add.map((box, index) => checkBox(box, index, false))
+    const update = arrays.update.map((box, index) => checkBox(box, index, true))
+    const remove = []
+    for (const [index, value] of arrays.remove.entries()) {
+      if (!Number.isSafeInteger(value) || value < 1) throw codedError('INVALID_ARGS', 'remove[' + index + '] 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
+      remove.push(value)
+    }
+    if (add.length + update.length + remove.length === 0) throw codedError('INVALID_ARGS', '至少要在 add/update/remove 中提供一个画框操作。')
+  return { instanceId: args.instanceId, expectedRevision: args.expectedRevision, add, update, remove }
+  }
+  if (kind === 'generate') {
+    const mode = args.mode === undefined ? 'revision' : args.mode
+    if (mode !== 'revision' && mode !== 'current') throw codedError('INVALID_ARGS', "mode 只能是 'revision' 或 'current'；省略默认 revision。")
+    if (typeof args.requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(args.requestId)) {
+      throw codedError('INVALID_ARGS', 'requestId 必须是 8–128 位幂等键，只含字母、数字和 . _ : -；一次生意的重试必须复用同一个值。')
+    }
+    const waitMs = args.waitMs === undefined ? 0 : args.waitMs
+    if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) {
+      throw codedError('INVALID_ARGS', 'waitMs 必须是 0–120000 的整数，省略或 0 立即返回。')
+    }
+    if (mode === 'current') {
+      if (args.instanceId !== undefined && (typeof args.instanceId !== 'string' || !args.instanceId)) {
+        throw codedError('INVALID_ARGS', 'current 模式省略 instanceId 即可使用当前唯一绑定的工作台；若提供则必须是非空字符串。')
+      }
+      if (args.expectedRevision !== undefined) {
+        throw codedError('INVALID_ARGS', 'current 模式不接受 expectedRevision；它会在工作台执行时原子捕获当前状态。若已有 revision 或刚编辑完，请改用默认的 revision 模式。')
+      }
+      return {
+        mode,
+        ...(args.instanceId === undefined ? {} : { instanceId: args.instanceId }),
+        requestId: args.requestId,
+        waitMs,
+      }
+    }
+    if (typeof args.instanceId !== 'string' || !args.instanceId) {
+      throw codedError('INVALID_ARGS', 'revision 模式需要提供由 moss_workbench_read 返回的 instanceId；只有 current 原样生成模式可以省略它。')
+    }
+    if (typeof args.expectedRevision !== 'string' || !args.expectedRevision || args.expectedRevision.length > 200) {
+      throw codedError('INVALID_ARGS', 'revision 模式需要 expectedRevision（来自最近一次 moss_workbench_read 顶层 revision）。')
+    }
+    return { mode, instanceId: args.instanceId, requestId: args.requestId, expectedRevision: args.expectedRevision, waitMs }
+  }
+  if (kind === 'generation_status' || kind === 'cancel_generation') {
+    if (typeof args.instanceId !== 'string' || !args.instanceId) {
+      throw codedError('INVALID_ARGS', kind + ' 需要提供 moss_workbench_read 返回的 instanceId。')
+    }
+    if (typeof args.generationId !== 'string' || !/^gen-[A-Za-z0-9._-]{6,100}$/.test(args.generationId)) {
+      throw codedError('INVALID_ARGS', 'generationId 必须来自 moss_workbench_generate 的回执。')
+    }
+    const clean = { instanceId: args.instanceId, generationId: args.generationId }
+    if (kind === 'generation_status') {
+      const waitMs = args.waitMs === undefined ? 20000 : args.waitMs
+      if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > MAX_WAIT_MS) {
+        throw codedError('INVALID_ARGS', 'waitMs 必须是 0–120000 的整数。')
+      }
+      clean.waitMs = waitMs
+    }
+    return clean
+  }
+  throw codedError('INVALID_ARGS', '未知的协作命令：' + String(kind))
+}
+
+async function materializeStage(baseUrl, stage, cacheDir = STAGE_CACHE_DIR) {
+  const source = stage && typeof stage.source === 'string' && stage.source ? stage.source : 'unknown'
+  const base = { present: Boolean(stage && stage.present), source, jobId: stage && stage.jobId ? String(stage.jobId) : '', generatedAt: stage && stage.generatedAt ? Number(stage.generatedAt) : null }
+  if (!base.present || !stage || !stage.referenceUrl) {
+    return { ...base, available: false, reason: '舞台上当前没有可读取的图片。' }
+  }
+  const rawUrl = String(stage.referenceUrl)
+  let target = null
+  let originalPath = null
+  try {
+    if (rawUrl.startsWith('blob:') || rawUrl.startsWith('data:')) {
+      return { ...base, available: false, reason: '舞台图只存在于当前浏览器（blob/data），第一版无法生成宿主本地路径。' }
+    }
+    const baseOrigin = new URL(baseUrl).origin
+    const resolved = new URL(rawUrl, baseUrl + '/')
+    if (resolved.origin !== baseOrigin) {
+      return { ...base, available: false, reason: '舞台图地址不属于当前 ComfyUI；为避免越权读取任意地址，未下载。' }
+    }
+    if (resolved.pathname.endsWith('/view')) {
+      target = new URL('/view' + resolved.search, baseOrigin)
+      if (source === 'generated') {
+        originalPath = await resolveComfyOutputPath(baseUrl, {
+          filename: resolved.searchParams.get('filename') || '',
+          subfolder: resolved.searchParams.get('subfolder') || '',
+          type: resolved.searchParams.get('type') || 'output',
+        })
+      }
+    } else {
+      return { ...base, available: false, reason: '舞台图片来源不是可核验的 ComfyUI 输出地址。' }
+    }
+  } catch {
+    return { ...base, available: false, reason: '舞台图地址无法解析。' }
+  }
+  let response = null
+  try {
+    response = await fetch(target, { signal: AbortSignal.timeout(15000) })
+    if (!response.ok) return { ...base, available: false, reason: '读取舞台图失败：ComfyUI HTTP ' + response.status }
+    const declared = Number(response.headers.get('content-length') || 0)
+    if (declared > MAX_STAGE_BYTES) return { ...base, available: false, reason: '舞台图超过 64MB，未复制。' }
+    const bytes = Buffer.from(await response.arrayBuffer())
+    if (!bytes.length) return { ...base, available: false, reason: '舞台图内容为空。' }
+    if (bytes.length > MAX_STAGE_BYTES) return { ...base, available: false, reason: '舞台图超过 64MB，未复制。' }
+    const mime = String(response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase()
+    const ext = mime === 'image/jpeg' || mime === 'image/jpg' ? '.jpg' : mime === 'image/webp' ? '.webp' : mime === 'image/gif' ? '.gif' : '.png'
+    const digest = createHash('sha256').update(bytes).digest('hex')
+    const imagePath = join(cacheDir, 'stage-' + digest.slice(0, 20) + ext)
+    await mkdir(cacheDir, { recursive: true })
+    await writeFile(imagePath, bytes)
+    return {
+      ...base,
+      available: true,
+      imagePath,
+      originalPath,
+      originalPathNote: 'originalPath 是 ComfyUI output 里的原始文件（可能为空，例如文件已被移动）；imagePath 是供 read_image 使用的本地校验快照。',
+      mime: mime || 'image/png',
+      bytes: bytes.length,
+      hash: digest.slice(0, 20),
+      note: '这是舞台当前显示图片的本地快照，不包含画框、参考层不透明度等界面叠层；需要查看时调用 read_image(imagePath)。',
+    }
+  } catch (error) {
+    return { ...base, available: false, reason: '读取舞台图失败：' + String((error && error.message) || error) }
+  }
+}
+
+async function resolveComfyOutputDir(baseUrl) {
+  const response = await fetch(`${baseUrl}/system_stats`, { signal: AbortSignal.timeout(10000) })
+  if (!response.ok) throw new Error('system_stats HTTP ' + response.status)
+  const stats = await response.json()
+  const argv = (stats && stats.system && stats.system.argv) || []
+  const mainPy = argv.find((entry) => typeof entry === 'string' && /main\.py$/i.test(entry))
+  if (!mainPy) throw new Error('无法从 ComfyUI system_stats 推导输出目录')
+  return join(dirname(mainPy), 'output')
+}
+
+async function resolveComfyOutputPath(baseUrl, image) {
+  try {
+    const filename = typeof image.filename === 'string' ? image.filename : ''
+    const subfolder = typeof image.subfolder === 'string' ? image.subfolder : ''
+    if (!filename || filename.includes('/') || filename.includes('\\') || filename.includes('..')) return null
+    if ((image.type || 'output') !== 'output') return null
+    const outputDir = await resolveComfyOutputDir(baseUrl)
+    const candidate = resolve(outputDir, subfolder, filename)
+    const rel = relative(resolve(outputDir), candidate)
+    if (!rel || rel.startsWith('..') || isAbsolute(rel)) return null
+    const info = await stat(candidate)
+    return info.isFile() ? candidate : null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Turn the browser's completed generation snapshot into a useful file receipt.
+ * The original ComfyUI output path is authoritative; the cached snapshot is
+ * what read_image should open. Never expose a guessed path as if it exists.
+ */
+async function enrichGeneration(baseUrl, result, cacheDir = STAGE_CACHE_DIR) {
+  const generation = result && result.generation
+  if (!generation || generation.status !== 'done' || !generation.promptId) return result
+  if (generation.output && generation.output.filename) return result
+  let image = null
+  let historyError = ''
+  for (let attempt = 0; attempt < 3 && !image; attempt++) {
+    try {
+      const response = await fetch(`${baseUrl}/history/${encodeURIComponent(generation.promptId)}`, { signal: AbortSignal.timeout(10000) })
+      if (response.ok) {
+        const history = await response.json()
+        const entry = history && (history[generation.promptId] || Object.values(history)[0])
+        for (const node of Object.values((entry && entry.outputs) || {})) {
+          const images = Array.isArray(node && node.images) ? node.images : []
+          const hit = images.find((item) => item && item.type === 'output' && item.filename) || images.find((item) => item && item.filename)
+          if (hit) { image = hit; break }
+        }
+      } else {
+        historyError = 'history HTTP ' + response.status
+      }
+    } catch (error) {
+      historyError = String((error && error.message) || error)
+    }
+    if (!image) await new Promise((done) => setTimeout(done, 250))
+  }
+  if (!image) {
+    return { ...result, generation: { ...generation, output: { available: false, reason: 'ComfyUI 尚未返回输出文件记录' + (historyError ? '：' + historyError : '') } } }
+  }
+  const filename = String(image.filename || '')
+  const subfolder = String(image.subfolder || '')
+  const type = String(image.type || 'output')
+  const path = await resolveComfyOutputPath(baseUrl, { filename, subfolder, type })
+  const ref = '/plugin/comfy-status/view?filename=' + encodeURIComponent(filename)
+    + '&subfolder=' + encodeURIComponent(subfolder) + '&type=' + encodeURIComponent(type)
+  const snapshot = await materializeStage(baseUrl, {
+    present: true,
+    source: 'generated',
+    jobId: generation.promptId,
+    generatedAt: generation.completedAt || generation.createdAt,
+    referenceUrl: ref,
+  }, cacheDir)
+  return {
+    ...result,
+    generation: {
+      ...generation,
+      output: {
+        available: Boolean(snapshot.available),
+        filename,
+        subfolder,
+        type,
+        path,
+        imagePath: snapshot.imagePath || null,
+        mime: snapshot.mime || '',
+        bytes: snapshot.bytes || 0,
+        hash: snapshot.hash || '',
+        url: generation.imageUrl || '',
+        note: 'path 是 ComfyUI output 里的原始落盘文件，可直接向用户报告；imagePath 是宿主校验后缓存的舞台图，用 read_image(imagePath) 看图。',
+      },
+    },
+  }
+}
+
+// Keep execute() lossless for programmatic callers. Only the model-facing text
+// projection is shortened. No cache or persisted copy of the user's draft.
+function pick(value, keys) {
+  return Object.fromEntries(keys.filter(k => Object.hasOwn(value, k)).map(k => [k, value[k]]))
+}
+
+function projectRead(value, args) {
+  const out = { ...value }
+  const selected = new Set(args.boxIndices || [])
+  if (selected.size && Array.isArray(value['prompt.boxes'])) {
+    out.boxCount = value['prompt.boxes'].length
+    out['prompt.boxes'] = value['prompt.boxes'].filter(box => selected.has(box.index))
+    out.missingBoxIndices = [...selected].filter(i => !out['prompt.boxes'].some(box => box.index === i))
+  }
+  if (args.responseMode === 'full') return out
+  delete out.boxesNote
+  delete out.capturedAt
+  const tags = {}
+  const unchanged = []
+  const known = new Set(args.known || [])
+  for (const part of value.parts || []) {
+    const raw = out[part]
+    if (raw == null || part === 'stage') continue
+    // Include the workbench identity, requested slice and raw data, even when
+    // the compact projection omits metadata. A revision alone cannot detect
+    // option changes or distinguish different queries and box selections.
+    const tag = createHash('sha256').update(JSON.stringify([
+      value.instanceId, value.workflowFile, value.loadGeneration, part,
+      part === 'prompt.boxes' ? [[...selected], out.boxCount] : null, raw,
+    ])).digest('hex').slice(0, 24)
+    tags[part] = tag
+    if (known.has(tag)) {
+      delete out[part]
+      unchanged.push(part)
+      continue
+    }
+    if (part === 'prompt.boxes' && Array.isArray(raw)) {
+      out[part] = raw.map(box => box.kind === 'text' ? box : { ...box, text: '' })
+    } else if (part === 'prompt.summary' || part === 'prompt.negative') {
+      const { effectiveText, ...field } = raw
+      if (typeof effectiveText === 'string' && effectiveText !== raw.text) {
+        // Never hide a stale or divergent effective prompt behind a success flag.
+        if (raw.presetApplied && raw.text && effectiveText.startsWith(raw.text)) field.effectiveSuffix = effectiveText.slice(raw.text.length)
+        else field.effectiveText = effectiveText
+      }
+      out[part] = field
+    } else if (part === 'canvas') {
+      out[part] = pick(raw, ['width', 'height', 'ratio', 'megapixels', 'multiple', 'availableRatios', 'boxCount', 'guideCount'])
+    } else if (part === 'settings.generation') {
+      out[part] = { ...pick(raw, ['version', 'models', 'sampling']), ...(raw.available ? { availableOmitted: true } : { available: null }) }
+    }
+  }
+  if (Object.keys(tags).length) out.tags = tags
+  if (unchanged.length) out.unchanged = unchanged
+  return out
+}
+
+function projectReceipt(name, args, value) {
+  if (!isObject(value) || value.ok === false || value.error || value.verified === false) return value
+  if (name === 'moss_workbench_read') return projectRead(value, args)
+  if (args.responseMode === 'full') return value
+  if (isObject(value.generation)) {
+    const g = value.generation
+    if (g.error || g.status === 'error') return value
+    const generation = pick(g, ['id', 'instanceId', 'requestId', 'promptId', 'mode', 'status', 'message', 'progress', 'percent',
+      'elapsedMs', 'seedMode', 'requestedSeed', 'resolvedSeed', 'reproducible', 'width', 'height', 'sampling',
+      'warning', 'note', 'stageUpdated', 'cancelledBy'])
+    if (g.submission) generation.submission = pick(g.submission, ['revision', 'inputHash', 'boxCount'])
+    if (g.output) generation.output = pick(g.output, ['available', 'reason', 'path', 'imagePath', 'filename', 'hash', 'error', 'warning'])
+    return { ...pick(value, ['ok', 'warning', 'waitTimedOut', 'connectionLost', 'progressNote', 'recoveredReceipt',
+      'idempotentReplay', 'cancelled', 'alreadyTerminal', 'message', 'note']), generation }
+  }
+  if (value.verified !== true || value.verification?.allPassed !== true) return value
+  const receipt = pick(value, ['instanceId', 'revision', 'version', 'fieldVersions', 'changed', 'summary', 'changes',
+    'verified', 'warning', 'generated', 'scope', 'settingsVersion', 'boxCount', 'fields', 'ok'])
+  receipt.verification = { allPassed: true }
+  if (value.persistence) receipt.persistence = pick(value.persistence, ['draftSaved', 'persisted'])
+  if (Array.isArray(value.applied)) receipt.appliedEdits = value.applied.length
+  else if (typeof value.applied === 'boolean') receipt.applied = value.applied
+  if (value.canvas) receipt.canvas = pick(value.canvas, ['width', 'height', 'ratio', 'megapixels', 'multiple', 'boxCount', 'guideCount', 'layoutRescaled'])
+  if (value.sampling && value.changed) {
+    receipt.changes = pick({ ...value.sampling, ...value.models }, value.changed)
+  }
+  return receipt
+}
+
+/** Register the DSH tools in the current (host) plugin scope. */
+export function registerMossAgentTools(ctx, bridge, options = {}) {
+  if (!ctx || !ctx.tools || typeof ctx.tools.register !== 'function') return 0
+  const baseUrl = String(options.baseUrl || 'http://127.0.0.1:8188').replace(/\/+$/, '')
+  const cacheDir = options.cacheDir || STAGE_CACHE_DIR
+  const make = (name, description, parameters, execute) => ({
+    name,
+    description,
+    parameters: { ...parameters, properties: { ...parameters.properties,
+      responseMode: { type: 'string', enum: ['compact', 'full'], default: 'compact' },
+    } },
+    // Allow room for the submit ACK, long wait and output materialization.
+    ...(parameters.properties.waitMs ? { timeoutMs: MAX_WAIT_MS + 120000 } : {}),
+    output: {
+      schema: { type: 'object', additionalProperties: true },
+      render(args, value) {
+        return [{ type: 'text', text: JSON.stringify(projectReceipt(name, args || {}, value)) }]
+      },
+    },
+    async execute(args, exec) {
+      let raw
+      try {
+        if (args?.responseMode !== undefined && !['compact', 'full'].includes(args.responseMode)) {
+          throw codedError('INVALID_ARGS', 'responseMode 必须是 compact 或 full。')
+        }
+        raw = await execute(args, exec)
+      } catch (error) {
+        if (error && error.toolError === true && error.code !== 'TOOL_CANCELLED') {
+          return toLosslessJson(structuredToolFailure(error))
+        }
+        throw error
+      }
+      const normalized = toLosslessJson(raw)
+      if (normalized !== null && typeof normalized === 'object' && !Array.isArray(normalized)) return normalized
+      const received = describeRawValue(raw)
+      const normalizedKind = normalized === null ? 'null' : Array.isArray(normalized) ? 'array' : typeof normalized
+      console.error('[dsh-comfy-enhance] 工具回执不是对象：' + name + ' raw=' + JSON.stringify(received).slice(0, 1000) + ' normalized=' + normalizedKind)
+      return {
+        ok: false,
+        error: {
+          code: 'NON_OBJECT_TOOL_RESULT',
+          message: '工具已执行，但宿主没有收到预期的对象回执（原始 ' + received.kind + '，规范化后 ' + normalizedKind + '）。请先读取当前状态或用 generation_status 核对，不要盲目重试。',
+          details: { received, normalizedKind },
+        },
+        capturedAt: Date.now(),
+      }
+    },
+  })
+  const execFor = (kind) => async (args, exec) => {
+    const statusRequestedAt = Date.now()
+    const validated = validateAgentArgs(kind, args)
+    const clean = {
+      read: validated,
+      edit_prompt: { instanceId: validated.instanceId, edits: validated.edits },
+      update_settings: {
+        instanceId: validated.instanceId,
+        expectedVersion: validated.expectedVersion,
+        changes: validated.changes,
+      },
+      update_canvas: {
+        instanceId: validated.instanceId,
+        expectedRevision: validated.expectedRevision,
+        ...(validated.ratio === undefined ? {} : { ratio: validated.ratio }),
+        ...(validated.megapixels === undefined ? {} : { megapixels: validated.megapixels }),
+      },
+      update_boxes: validated,
+      apply_patch: validated,
+      generate: {
+        mode: validated.mode,
+        ...(validated.instanceId === undefined ? {} : { instanceId: validated.instanceId }),
+        requestId: validated.requestId,
+        ...(validated.expectedRevision === undefined ? {} : { expectedRevision: validated.expectedRevision }),
+      },
+      generation_status: {
+        instanceId: validated.instanceId,
+        generationId: validated.generationId,
+      },
+      cancel_generation: {
+        instanceId: validated.instanceId,
+        generationId: validated.generationId,
+      },
+    }[kind]
+    let result = await bridge.dispatch(kind, clean, exec && exec.agent, { signal: exec && exec.signal })
+    if (kind === 'generate' && !(isObject(result) && result.ok === true && isObject(result.generation) && typeof result.generation.id === 'string')) {
+      // The browser registers a generation before submitting it. If the first
+      // reply got lost/mangled in transport, recover the SAME task by requestId
+      // with a read-only lookup. Never call generate again for this recovery.
+      const initial = describeRawValue(result)
+      try {
+        const recovered = await bridge.dispatch('generation_lookup', {
+          instanceId: clean.instanceId,
+          requestId: clean.requestId,
+        }, exec && exec.agent, { signal: exec && exec.signal })
+        if (isObject(recovered) && recovered.ok === true && isObject(recovered.generation) && typeof recovered.generation.id === 'string') {
+          result = toLosslessJson({ ...recovered, recoveredReceipt: true, receiptRecovery: { initial } })
+        } else {
+          return {
+            ok: false,
+            error: {
+              code: 'NON_OBJECT_TOOL_RESULT',
+              message: '生图请求已发送，但首次回执异常，且按 requestId 的只读恢复也没有找到任务。请先读取舞台或相册核对，不要自动重复提交。',
+              details: { initial, lookup: describeRawValue(recovered) },
+            },
+            capturedAt: Date.now(),
+          }
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          error: {
+            code: 'NON_OBJECT_TOOL_RESULT',
+            message: '生图请求已发送，但首次回执异常，只读恢复也失败：' + String((error && error.message) || error).slice(0, 300),
+            details: { initial, lookupErrorCode: String((error && error.code) || ''), lookupErrorMessage: String((error && error.message) || error).slice(0, 300) },
+          },
+          capturedAt: Date.now(),
+        }
+      }
+    }
+    if (kind === 'read' && result && result.stage) {
+      result = { ...result, stage: await materializeStage(baseUrl, result.stage, cacheDir) }
+    }
+    if (kind === 'generate' && result && result.ok === true && result.generation && result.generation.id && validated.waitMs > 0) {
+      const waitStartedAt = Date.now()
+      return await waitForGeneration({
+        validated: {
+          ...validated,
+          instanceId: validated.instanceId || result.generation.instanceId,
+          generationId: result.generation.id,
+        },
+        exec,
+        initial: result,
+        statusRequestedAt,
+        waitStartedAt,
+      })
+    }
+    if (result && typeof result === 'object' && !Array.isArray(result)) result = { ...result, capturedAt: Date.now() }
+    return result
+  }
+  const wait = (ms, signal) => new Promise((resolveWait, rejectWait) => {
+    if (signal && signal.aborted) { rejectWait(codedError('TOOL_CANCELLED', '工具调用已取消。')); return }
+    const timer = setTimeout(() => { cleanup(); resolveWait() }, ms)
+    const onAbort = () => { cleanup(); rejectWait(codedError('TOOL_CANCELLED', '工具调用已取消。')) }
+    const cleanup = () => {
+      clearTimeout(timer)
+      if (signal) signal.removeEventListener('abort', onAbort)
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+  })
+  const makeTimed = (statusRequestedAt, waitStartedAt) => (value, waitEndedAt, cacheReadyAt = null) => {
+    const capturedAt = Date.now()
+    const baseline = cacheReadyAt === null ? waitEndedAt : cacheReadyAt
+    return {
+      ...value,
+      statusRequestedAt,
+      waitStartedAt,
+      waitEndedAt,
+      cacheReadyAt,
+      capturedAt,
+      timingBreakdown: {
+        requestToWaitStartMs: waitStartedAt - statusRequestedAt,
+        waitMs: waitEndedAt - waitStartedAt,
+        cacheMs: cacheReadyAt === null ? null : cacheReadyAt - waitEndedAt,
+        captureLagMs: capturedAt - baseline,
+      },
+    }
+  }
+  /**
+   * Host-side long wait shared by generate(waitMs) and generation_status.
+   * Each poll is a short browser command; the browser loop is never blocked.
+   */
+  const waitForGeneration = async (options) => {
+    const { validated, exec, initial = null, statusRequestedAt, waitStartedAt } = options
+    const signal = exec && exec.signal
+    const format = makeTimed(statusRequestedAt, waitStartedAt)
+    const flags = initial ? pick(initial, ['idempotentReplay', 'recoveredReceipt', 'receiptRecovery']) : {}
+    const timed = (result, ...timing) => format({ ...flags, ...result }, ...timing)
+    const deadline = waitStartedAt + validated.waitMs
+    let lastKnown = initial
+    let cursor = initial
+    let needFetch = !initial
+    for (;;) {
+      if (needFetch) {
+        try {
+          cursor = await bridge.dispatch('generation_status', {
+            instanceId: validated.instanceId,
+            generationId: validated.generationId,
+          }, exec && exec.agent, { signal })
+          if (!cursor?.generation || cursor.generation.id !== validated.generationId ||
+              (cursor.generation.instanceId && cursor.generation.instanceId !== validated.instanceId)) {
+            throw codedError('STATUS_MISMATCH', '未拿到同一任务的状态，请核对原 generationId，不要重新提交。')
+          }
+          lastKnown = cursor
+        } catch (error) {
+          if (signal?.aborted) throw codedError('TOOL_CANCELLED', '停止等待，未自动取消或重复提交生图。')
+          if (lastKnown && ['NO_ACTIVE_COLLAB', 'COLLAB_CLOSED', 'COLLAB_OFFLINE', 'COMMAND_NOT_DELIVERED', 'RESULT_UNKNOWN', 'STATUS_MISMATCH'].includes(error?.code)) {
+            return timed({ ...lastKnown, connectionLost: true, progressNote: '等待期间与工作台的连接中断；以下是最后收到的进度，不代表任务已停止。' }, Date.now())
+          }
+          throw error
+        }
+      } else {
+        needFetch = true
+      }
+      const generation = cursor && cursor.generation
+      const observedAt = Date.now()
+      if (!generation) return timed(cursor, observedAt)
+      if (generation.status === 'done') {
+        const waitEndedAt = Date.now()
+        const enriched = await enrichGeneration(baseUrl, cursor, cacheDir)
+        const cacheReadyAt = Date.now()
+        return timed(enriched, waitEndedAt, cacheReadyAt)
+      }
+      if (generation.status === 'error' || generation.status === 'cancelled') return timed(cursor, observedAt)
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) return { ...timed(cursor, observedAt), waitTimedOut: true }
+      // The workbench keeps displaying live progress. Back off host queries
+      // during longer jobs without delaying cancellation or missing the deadline.
+      const interval = observedAt - waitStartedAt < 5000 ? 400 : 1200
+      await wait(Math.min(interval, remaining), signal)
+      if (Date.now() >= deadline) return { ...timed(lastKnown, Date.now()), waitTimedOut: true }
+      cursor = null
+      needFetch = true
+    }
+  }
+  const generationStatus = async (args, exec) => {
+    const statusRequestedAt = Date.now()
+    const validated = validateAgentArgs('generation_status', args)
+    const waitStartedAt = Date.now()
+    return await waitForGeneration({ validated, exec, statusRequestedAt, waitStartedAt })
+  }
+  const generationStatusHandler = generationStatus
+
+  const definitions = [
+    make(
+      'moss_workbench_read',
+      '只读已授权 MOSS 工作台。改前取 instanceId、revision、字段 version；长文先用 prompt.outline。只读必要分区；compact 返回可编辑原文，effectiveSuffix 是追加预设；需要完整 effectiveText、settings.generation.available 或诊断时用 full。stage 图片须 read_image(imagePath)。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['parts'],
+        properties: {
+          parts: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 20,
+            items: { type: 'string', enum: READ_PARTS },
+            description: '要读取的分区；只读需要的部分，长提示词优先先读 prompt.outline。',
+          },
+          query: { type: 'string', description: '仅 prompt.search 使用：要查找的原文片段（大小写不敏感，最多返回 20 个命中及上下文）。' },
+          boxIndices: { type: 'array', maxItems: 200, items: { type: 'integer', minimum: 1, maximum: 200 }, description: 'prompt.boxes 按原索引取指定框，[] 取全部。' },
+          known: { type: 'array', maxItems: 20, items: { type: 'string' }, description: '首次 []；compact 传之前保留的 tags 值，仅返回变化分区和 unchanged。' },
+          blockKeys: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '仅 prompt.blocks 使用：来自 prompt.outline 的临时段标识，如 summary:1、negative:2；文档变化后需重新读 outline。',
+          },
+        },
+      },
+      execFor('read'),
+    ),
+    make(
+      'moss_workbench_edit_prompt',
+      '需可读写授权。按字段 version 精确替换 summary/negative 正文，勿附固定词。每个 oldText 在原文中须唯一；重叠、版本过期或用户编辑中则全拒。可撤销；verified 且有新 revision 可直接生成，保存失败看 persistence。多类修改用 apply_patch。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instanceId', 'edits'],
+        properties: {
+          instanceId: { type: 'string', description: '来自最近一次 moss_workbench_read 返回的当前工作台实例 id。' },
+          edits: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 20,
+            items: {
+              type: 'object',
+              additionalProperties: false,
+              required: ['field', 'expectedVersion', 'oldText', 'newText'],
+              properties: {
+                field: { type: 'string', enum: ['summary', 'negative'], description: 'summary=整图描述原文；negative=负面提示词原文。固定词预设不包含在原文里，不要重复追加。' },
+                expectedVersion: { type: 'string', description: '对应的 prompt.summary.version 或 prompt.negative.version；任何同字段手动改动都会使版本失效。' },
+                oldText: { type: 'string', description: '修改前原文中的一个精确片段；必须在本字段中唯一出现。' },
+                newText: { type: 'string', description: '替换后的完整片段；不要包含 Markdown 标题、JSON 外壳或未要求的整段改写。' },
+              },
+            },
+          },
+        },
+      },
+      execFor('edit_prompt'),
+    ),
+    make(
+      'moss_workbench_update_settings',
+      '可读写授权后改全局生图偏好，影响其他工作流；不自动生图。先读 settings.generation.version，模型及采样器从 full 的 available 选。随机模式设 seed 必须同时设 fixed。可条件撤销，verified 后可用新 revision。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instanceId', 'expectedVersion', 'changes'],
+        properties: {
+          instanceId: { type: 'string', description: '来自最近一次 moss_workbench_read 返回的工作台实例 id。' },
+          expectedVersion: { type: 'string', description: '来自 settings.generation.version；如果用户在读取后改过任何模型/采样设置，版本会变化并拒绝整批。' },
+          changes: {
+            type: 'object',
+            additionalProperties: false,
+            description: '要更改的生成设置，至少一项；未给出的字段保持原值。模型和 LoRA 名必须来自 settings.generation.available；loras 是完整有序数组，最多 4 项，空数组清空。',
+            properties: {
+              steps: { type: 'integer', minimum: 1, maximum: 100 },
+              cfg: { type: 'number', minimum: 0, maximum: 30 },
+              sampler: { type: 'string' },
+              scheduler: { type: 'string' },
+              seedMode: { type: 'string', enum: ['fixed', 'random'] },
+              seed: { type: 'integer', minimum: 0 },
+              unet: { type: 'string', description: '必须来自 settings.generation.available.unet。' },
+              clip: { type: 'string', description: '必须来自 settings.generation.available.clip。' },
+              vae: { type: 'string', description: '必须来自 settings.generation.available.vae。' },
+              loras: {
+                type: 'array',
+                maxItems: 4,
+                description: '完整有序的 LoRA 列表，替换当前列表；每项强度必须在 0–2。',
+                items: {
+                  type: 'object',
+                  additionalProperties: false,
+                  required: ['name', 'strength'],
+                  properties: {
+                    name: { type: 'string' },
+                    strength: { type: 'number', minimum: 0, maximum: 2 },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      execFor('update_settings'),
+    ),
+    make(
+      'moss_workbench_update_canvas',
+      '仅按明确要求，在可读写工作台改比例或 MP，等比缩放画框和辅助线。先读 canvas；版本过期拒写。改后要操作画框须按新尺寸重读坐标。不自动生图。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instanceId', 'expectedRevision'],
+        properties: {
+          instanceId: { type: 'string', description: '最近一次 moss_workbench_read 返回的当前工作台 instanceId。' },
+          expectedRevision: { type: 'string', description: '最近一次 moss_workbench_read 返回的 revision；读取后画板被修改则拒绝。' },
+          ratio: { type: 'string', description: '可选，画幅比例标签如 "2:3"；必须来自 canvas.availableRatios。' },
+          megapixels: { type: 'number', minimum: 0.1, maximum: 16, description: '可选，目标百万像素（MP），与工作台界面一致；实际宽高由工作流网格 multiple 取整。' },
+        },
+      },
+      execFor('update_canvas'),
+    ),
+    make(
+      'moss_workbench_update_boxes',
+      '可读写后先读 canvas 和 prompt.boxes。按同一 revision 下的 1 起始索引增删改；禁止重复或冲突。像素坐标不得越界；object/character 用 desc 且 text 为空，text 框用 text。原子修改、可撤销，不生图。verified 后可用新 revision；完整框列表用 full。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instanceId', 'expectedRevision', 'add', 'update', 'remove'],
+        properties: {
+          instanceId: { type: 'string', description: '最近一次 moss_workbench_read 返回的当前工作台 instanceId。' },
+          expectedRevision: { type: 'string', description: '最近一次 read 返回的整体 revision；读取后画板变化会拒绝整批。' },
+          add: {
+            type: 'array', maxItems: 50,
+            description: '新增并追加到列表末尾的画框；没有新增传 []。',
+            items: {
+              type: 'object', additionalProperties: false,
+              required: ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette'],
+              properties: {
+                kind: { type: 'string', enum: ['object', 'character', 'text'] },
+                x: { type: 'integer', minimum: 0 }, y: { type: 'integer', minimum: 0 },
+                width: { type: 'integer', minimum: 16 }, height: { type: 'integer', minimum: 16 },
+                desc: { type: 'string' }, text: { type: 'string' }, rotation: { type: 'integer', minimum: -360, maximum: 360 },
+                palette: { type: 'array', maxItems: 5, items: { type: 'string' } },
+              },
+            },
+          },
+          update: {
+            type: 'array', maxItems: 50,
+            description: '按读取回执的 index（从 1 开始）完整替换对应画框；没有更新传 []。',
+            items: {
+              type: 'object', additionalProperties: false,
+              required: ['index', 'kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette'],
+              properties: {
+                index: { type: 'integer', minimum: 1 },
+                kind: { type: 'string', enum: ['object', 'character', 'text'] },
+                x: { type: 'integer', minimum: 0 }, y: { type: 'integer', minimum: 0 },
+                width: { type: 'integer', minimum: 16 }, height: { type: 'integer', minimum: 16 },
+                desc: { type: 'string' }, text: { type: 'string' }, rotation: { type: 'integer', minimum: -360, maximum: 360 },
+                palette: { type: 'array', maxItems: 5, items: { type: 'string' } },
+              },
+            },
+          },
+          remove: { type: 'array', maxItems: 50, description: '按读取回执的 index（从 1 开始）删除；没有删除传 []。', items: { type: 'integer', minimum: 1 } },
+        },
+      },
+      execFor('update_boxes'),
+    ),
+    make(
+      'moss_workbench_generate',
+      '用户明确要求且开启允许 Agent 生图时提交一次。用 read 或已 verified 的最新 revision。完全原样重抽优先 generate_current。随机种子看 resolvedSeed。回执不确定复用原 requestId；运行中按 generation.id 查，不重提；done 后 read_image(generation.output.imagePath) 验图。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['requestId'],
+        properties: {
+          mode: { type: 'string', enum: ['revision', 'current'], description: '默认 revision 要求 instanceId 和 expectedRevision；current 仅原样再抽，禁传 expectedRevision。' },
+          instanceId: { type: 'string' },
+          requestId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$', description: '新任务才换幂等键。' },
+          expectedRevision: { type: 'string' },
+          waitMs: WAIT_SCHEMA,
+        },
+      },
+      execFor('generate'),
+    ),
+    make(
+      'moss_workbench_generate_current',
+      '仅用户明确要求完全原样再生成时用，需允许 Agent 生图。原子捕获当前输入；刚修改或指定版本请用 generate。新请求换 requestId，不确定复用原值。done 后 read_image 验图，超时查同一任务。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['requestId', 'waitMs'],
+        properties: {
+          requestId: { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$', description: '本次原样生成的新幂等键（8–128 位）；结果不确定重试必须复用同一个值。' },
+          waitMs: WAIT_SCHEMA,
+        },
+      },
+      (args, exec) => execFor('generate')({ mode: 'current', requestId: args.requestId, waitMs: args.waitMs }, exec),
+    ),
+    make(
+      'moss_workbench_generation_status',
+      '需允许 Agent 生图。用原 instanceId 与 generation.id 继续等待，直到 done/error/cancelled。断线或超时不重发。done 后用 read_image(generation.output.imagePath) 验图；output.path 为落盘路径。full 含计时明细。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instanceId', 'generationId'],
+        properties: {
+          instanceId: { type: 'string', description: 'moss_workbench_generate 使用的工作台 instanceId。' },
+          generationId: { type: 'string', pattern: '^gen-[A-Za-z0-9._-]{6,100}$', description: 'moss_workbench_generate 返回的 generationId。' },
+          waitMs: WAIT_SCHEMA,
+        },
+      },
+      generationStatusHandler,
+    ),
+    make(
+      'moss_workbench_cancel_generation',
+      '仅用户要求停止且允许 Agent 生图时，取消指定队列任务或中断运行；不会删除成图。不确定时先查原任务状态。',
+      {
+        type: 'object',
+        additionalProperties: false,
+        required: ['instanceId', 'generationId'],
+        properties: {
+          instanceId: { type: 'string', description: 'moss_workbench_generate 使用的工作台 instanceId。' },
+          generationId: { type: 'string', pattern: '^gen-[A-Za-z0-9._-]{6,100}$', description: '要取消的 generationId。' },
+        },
+      },
+      execFor('cancel_generation'),
+    ),
+  ]
+  const props = name => definitions.find(tool => tool.name === 'moss_workbench_' + name).parameters.properties
+  const { instanceId, expectedRevision, add, update, remove } = props('update_boxes')
+  definitions.push(make(
+    'moss_workbench_apply_patch',
+    '可读写时合并正文、画框、全局采样/模型设置，一次校验、一次撤销，不自动生图。先读有关分区；edits 同 edit_prompt，画框同 update_boxes；无操作的数组填 []。LoRA、画布另改。任一冲突整批拒绝。只用 verified 的新 revision 生图。',
+    {
+      type: 'object', additionalProperties: false, required: ['instanceId', 'expectedRevision'],
+      properties: {
+        instanceId, expectedRevision, edits: { ...props('edit_prompt').edits, minItems: 0 }, add, update, remove,
+        settingsVersion: { type: 'string', description: '改全局设置必填 settings.generation.version；不改可填空串。' },
+        settings: {
+          type: 'array', maxItems: PATCH_SETTINGS.length,
+          description: '只列改动项，value 为字符串，数字用十进制。模型/采样器须在 full 的 available 里。',
+          items: { type: 'object', additionalProperties: false, required: ['key', 'value'], properties: {
+            key: { type: 'string', enum: PATCH_SETTINGS }, value: { type: 'string' },
+          } },
+        },
+      },
+    },
+    execFor('apply_patch'),
+  ))
+  let count = 0
+  for (const definition of definitions) {
+    try {
+      ctx.tools.register(definition)
+      count++
+    } catch (error) {
+      console.error('[dsh-comfy-enhance] MOSS Agent 工具注册失败：' + definition.name, error)
+    }
+  }
+  return count
+}

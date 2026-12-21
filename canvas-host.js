@@ -15,9 +15,11 @@ import net from 'node:net'
 import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
+import { createMossCollabBridge, registerMossAgentTools } from './moss-collab.js'
 
 const DEFAULT_URL = 'http://127.0.0.1:8188'
 const TIMEOUT_MS = 4000
+const MAX_REMOTE_IMAGE_BYTES = 64 * 1024 * 1024
 const PREFIX = '/plugin/comfy-canvas'
 const MAX_BODY = 16 * 1024 * 1024
 /** Bundled, empty-board MOSS workflow installed on first use. */
@@ -639,14 +641,26 @@ function proxiedRequest(urlString, options, proxy) {
           },
           (res) => {
             const chunks = []
-            res.on('data', (chunk) => chunks.push(Buffer.from(chunk)))
-            res.on('end', () =>
-              done({
-                status: res.statusCode || 0,
-                headers: res.headers || {},
-                text: Buffer.concat(chunks).toString('utf8'),
-              }),
-            )
+            let total = 0
+            res.on('data', (chunk) => {
+              const part = Buffer.from(chunk)
+              total += part.length
+              if (options && options.binary && total > MAX_REMOTE_IMAGE_BYTES) {
+                const tooBig = new Error('上游响应超过 ' + Math.round(MAX_REMOTE_IMAGE_BYTES / 1048576) + 'MB')
+                tooBig.code = 'IMAGE_TOO_LARGE'
+                res.destroy(tooBig)
+                fail(tooBig)
+                return
+              }
+              chunks.push(part)
+            })
+            res.on('end', () => {
+              const raw = Buffer.concat(chunks)
+              const result = { status: res.statusCode || 0, headers: res.headers || {} }
+              if (options && options.binary) result.bytes = raw
+              else result.text = raw.toString('utf8')
+              done(result)
+            })
             res.on('error', fail)
           },
         )
@@ -717,6 +731,529 @@ async function remoteFetch(urlString, init, proxySpec) {
   }
   const detail = describeFetchError(lastError)
   throw new Error(proxy ? '经代理失败（已重试 ' + attempts + ' 次）· ' + detail : detail + '（已重试 ' + attempts + ' 次）')
+}
+
+/** 下载上游返回的图片 URL。浏览器不直连厂商，所以代理也必须在这里生效。 */
+async function remoteFetchBuffer(urlString, proxySpec, timeoutMs = 120000) {
+  const proxy = parseProxyUrl(proxySpec)
+  try {
+    if (proxy) {
+      return await proxiedRequest(
+        urlString,
+        { method: 'GET', headers: { accept: 'image/*,*/*;q=0.8' }, binary: true, timeoutMs },
+        proxy,
+      )
+    }
+    const res = await fetch(urlString, {
+      headers: { accept: 'image/*,*/*;q=0.8' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const declared = Number(res.headers.get('content-length') || 0)
+    if (Number.isFinite(declared) && declared > MAX_REMOTE_IMAGE_BYTES) {
+      throw new Error('图片超过 ' + Math.round(MAX_REMOTE_IMAGE_BYTES / 1048576) + 'MB')
+    }
+    const bytes = Buffer.from(await res.arrayBuffer())
+    if (bytes.length > MAX_REMOTE_IMAGE_BYTES) {
+      throw new Error('图片超过 ' + Math.round(MAX_REMOTE_IMAGE_BYTES / 1048576) + 'MB')
+    }
+    return { status: res.status, headers: res.headers, bytes }
+  } catch (error) {
+    if (error && error.code === 'IMAGE_TOO_LARGE') throw error
+    throw new Error('下载生成图失败：' + describeFetchError(error))
+  }
+}
+
+/**
+ * 在线 API 的模型族识别。只把 GPT Image 当作支持 OpenAI 扩展参数和流式的族；
+ * 聚合站里的 Nano Banana / Seedream / MiniMax / Midjourney 走保守的通用协议。
+ */
+export function onlineModelProfile(model) {
+  const id = String(model || '').trim()
+  let family = 'generic'
+  if (/^gpt-image(?:$|[-_.])/i.test(id)) family = 'gpt-image'
+  else if (/^nano-banana(?:$|[-_.])/i.test(id)) family = 'nano-banana'
+  else if (/^(?:doubao[-_])?seedream(?:$|[-_.])/i.test(id)) family = 'seedream'
+  else if (/^minimax(?:$|[-_.])/i.test(id) && /image/i.test(id)) family = 'minimax'
+  else if (/^midjourney(?:$|[-_.\s])/i.test(id)) family = 'midjourney'
+  const labels = {
+    'gpt-image': 'GPT Image',
+    'nano-banana': 'Nano Banana',
+    seedream: 'Seedream',
+    minimax: 'MiniMax（OpenAI 兼容）',
+    midjourney: 'Midjourney',
+    generic: '通用 OpenAI 兼容',
+  }
+  return {
+    family,
+    label: labels[family],
+    richParams: family === 'gpt-image',
+    canTryStream: family === 'gpt-image',
+  }
+}
+
+/** 文生图请求体：非 GPT 模型不发送质量、背景、输出格式、response_format 等扩展字段。 */
+export function buildOpenAiImagePayload(body) {
+  const source = body && typeof body === 'object' ? body : {}
+  const model = typeof source.model === 'string' && source.model.trim() ? source.model.trim() : 'gpt-image-1'
+  const prompt = typeof source.prompt === 'string' ? source.prompt : ''
+  const size = typeof source.size === 'string' && source.size.trim() ? source.size.trim() : '1024x1024'
+  const profile = onlineModelProfile(model)
+  const count = Math.min(Math.max(1, Math.trunc(Number(source.n) || 1)), 4)
+  const payload = { model, prompt, n: count }
+  if (profile.richParams || size !== 'auto') payload.size = size
+  if (profile.richParams) {
+    payload.quality = ['low', 'medium', 'high', 'xhigh', 'auto'].includes(source.quality) ? source.quality : 'auto'
+    payload.background = ['transparent', 'opaque', 'auto'].includes(source.background)
+      ? source.background
+      : 'auto'
+    payload.output_format = ['png', 'jpeg', 'webp'].includes(source.output_format)
+      ? source.output_format
+      : 'png'
+    payload.response_format = 'b64_json'
+  }
+  return payload
+}
+
+const RETRY_FIELD_ALIASES = {
+  stream: ['stream', 'streaming'],
+  partial_images: ['partial_images', 'partialImages'],
+  output_format: ['output_format', 'outputFormat'],
+  background: ['background'],
+  quality: ['quality'],
+  response_format: ['response_format', 'responseFormat'],
+  size: ['size'],
+  n: ['n'],
+}
+
+function errorMentionsField(raw, aliases) {
+  return aliases.some((alias) => {
+    const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return new RegExp('(?:^|[^a-zA-Z0-9_])' + escaped + '(?:$|[^a-zA-Z0-9_])', 'i').test(raw)
+  })
+}
+
+/**
+ * 上游明确以 400/422 拒绝某个可选字段时，返回去掉这些字段后的重试请求体。
+ * 只处理“参数不支持/无效”类错误；认证、余额、内容审核等错误原样返回，避免盲目重试。
+ */
+export function nextImagePayloadAfterRejection(payload, status, errorText) {
+  if (![400, 422].includes(Number(status))) return null
+  const raw = String(errorText || '')
+  const rejectsParameter =
+    /不支持|不支援|请关闭|关闭\s*(?:stream|流式)|not\s+support|doesn['’]t\s+support|unsupported|not\s+allowed|unrecognized|unknown|invalid|unexpected|extra\s+(?:field|input|param|parameter)|must\s+(?:be|not|match)|should\s+be|can\s+only|only\s+support|cannot|can['’]t|not\s+valid|无效|未知|多余|不允许|只支持|必须/i.test(
+      raw,
+    )
+  if (!rejectsParameter) return null
+  const next = Object.assign({}, payload)
+  let changed = false
+  if (Object.prototype.hasOwnProperty.call(next, 'stream') && errorMentionsField(raw, RETRY_FIELD_ALIASES.stream)) {
+    delete next.stream
+    if (Object.prototype.hasOwnProperty.call(next, 'partial_images')) delete next.partial_images
+    changed = true
+  }
+  for (const [field, aliases] of Object.entries(RETRY_FIELD_ALIASES)) {
+    if (field === 'stream' || !Object.prototype.hasOwnProperty.call(next, field)) continue
+    if (!errorMentionsField(raw, aliases)) continue
+    delete next[field]
+    changed = true
+  }
+  if (changed && !Object.prototype.hasOwnProperty.call(next, 'stream')) delete next.partial_images
+  return changed ? next : null
+}
+
+function messageFromErrorValue(value) {
+  if (typeof value === 'string') return value.trim()
+  if (!value || typeof value !== 'object') return ''
+  for (const key of ['message', 'msg', 'detail', 'error_msg', 'errorMsg', 'error']) {
+    const found = messageFromErrorValue(value[key])
+    if (found) return found
+  }
+  return ''
+}
+
+/** 提取上游 JSON/文本错误中的人类可读说明。 */
+export function extractUpstreamDetail(raw) {
+  const text = String(raw == null ? '' : raw).trim()
+  if (!text) return ''
+  let parsed = null
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    parsed = null
+  }
+  if (parsed && typeof parsed === 'object') {
+    for (const key of ['error', 'message', 'msg', 'detail', 'error_msg', 'errorMsg']) {
+      const found = messageFromErrorValue(parsed[key])
+      if (found) return found.replace(/\s+/g, ' ').trim().slice(0, 800)
+    }
+  }
+  const plain = text
+    .replace(/^data:\s*/i, '')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return plain.slice(0, 800)
+}
+
+export function formatUpstreamError(status, raw) {
+  const detail = extractUpstreamDetail(raw)
+  return '上游 HTTP ' + status + (detail ? '：' + detail : '（无错误说明）')
+}
+
+function safeImageMime(value) {
+  const found = /^image\/[a-z0-9.+-]+/i.exec(String(value || '').trim().toLowerCase())
+  let mime = found ? found[0] : ''
+  if (mime === 'image/jpg') mime = 'image/jpeg'
+  if (mime === 'image/x-ms-bmp') mime = 'image/bmp'
+  return mime
+}
+
+function imageMimeOfBytes(bytes) {
+  if (!bytes || bytes.length < 3) return ''
+  const b = Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 32))
+  if (b.length >= 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png'
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg'
+  if (b.length >= 6 && b.subarray(0, 6).toString('ascii').match(/^GIF8[79]a$/)) return 'image/gif'
+  if (b.length >= 12 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp'
+  }
+  if (b[0] === 0x42 && b[1] === 0x4d) return 'image/bmp'
+  if (b.length >= 12 && b.subarray(4, 8).toString('ascii') === 'ftyp') {
+    const brand = b.subarray(8, 12).toString('ascii')
+    if (brand === 'avif' || brand === 'avis') return 'image/avif'
+    if (brand === 'heic' || brand === 'heix' || brand === 'hevc') return 'image/heic'
+  }
+  return ''
+}
+
+function imageMimeOfBase64(text) {
+  try {
+    const sample = Buffer.from(String(text || '').replace(/\s+/g, '').slice(0, 256), 'base64')
+    return imageMimeOfBytes(sample)
+  } catch {
+    return ''
+  }
+}
+
+function normalizedImageBase64(raw, declaredMime = '') {
+  let text = String(raw || '').trim()
+  if (!text) return null
+  let mime = safeImageMime(declaredMime)
+  if (/^data:image\//i.test(text)) {
+    const matched = /^data:(image\/[a-z0-9.+-]+);base64,/i.exec(text)
+    if (!matched) return null
+    mime = safeImageMime(matched[1])
+    text = text.slice(matched[0].length)
+  }
+  text = text.replace(/\s+/g, '')
+  if (!text || !/^[A-Za-z0-9+/_-]+={0,2}$/.test(text)) return null
+  if (!mime) mime = imageMimeOfBase64(text)
+  return { b64: text, mime: mime || '' }
+}
+
+function headerValue(headers, name) {
+  if (!headers) return ''
+  if (typeof headers.get === 'function') return String(headers.get(name) || '')
+  return String(headers[name] || headers[name.toLowerCase()] || '')
+}
+
+const IMAGE_PENDING_STATUSES = new Set([
+  'queued',
+  'queueing',
+  'pending',
+  'processing',
+  'running',
+  'in_progress',
+  'in-progress',
+  'starting',
+  'submitted',
+  'waiting',
+  'generating',
+  'created',
+])
+const IMAGE_FAILED_STATUSES = new Set(['failed', 'failure', 'error', 'cancelled', 'canceled', 'timeout', 'expired', 'rejected'])
+
+function rootLooksLikeImageTask(node) {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) return null
+  const status =
+    typeof node.status === 'string'
+      ? node.status.toLowerCase()
+      : typeof node.task_status === 'string'
+        ? node.task_status.toLowerCase()
+        : typeof node.state === 'string'
+          ? node.state.toLowerCase()
+          : ''
+  const taskKeyId = typeof node.task_id === 'string' ? node.task_id : typeof node.taskId === 'string' ? node.taskId : ''
+  const pollUrl =
+    typeof node.poll_url === 'string'
+      ? node.poll_url
+      : typeof node.pollUrl === 'string'
+        ? node.pollUrl
+        : typeof node.status_url === 'string'
+          ? node.status_url
+          : typeof node.statusUrl === 'string'
+            ? node.statusUrl
+            : typeof node.get_url === 'string'
+              ? node.get_url
+              : typeof node.getUrl === 'string'
+                ? node.getUrl
+                : ''
+  const id =
+    taskKeyId ||
+    (typeof node.id === 'string' || typeof node.id === 'number' ? String(node.id) : '') ||
+    (typeof node.taskId === 'string' ? node.taskId : '')
+  if (!taskKeyId && !pollUrl && !IMAGE_PENDING_STATUSES.has(status) && !IMAGE_FAILED_STATUSES.has(status)) return null
+  return { id, pollUrl, status }
+}
+
+/** 识别“先返回任务、再轮询取图”的响应；普通同步响应返回 null。 */
+export function extractImageTask(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null
+  const roots = [payload, payload.data, payload.result, payload.output].filter(
+    (item) => item && typeof item === 'object' && !Array.isArray(item),
+  )
+  let info = null
+  for (const root of roots) {
+    const found = rootLooksLikeImageTask(root)
+    if (!found || (!found.id && !found.pollUrl && !found.status)) continue
+    info = info || { id: '', pollUrl: '', status: '' }
+    if (found.id) info.id = found.id
+    if (found.pollUrl) info.pollUrl = found.pollUrl
+    if (found.status) info.status = found.status
+  }
+  if (info) {
+    // OneAPI/NewAPI style wrappers may nest urls.get instead of exposing poll_url.
+    for (const root of roots) {
+      const nested = (root.urls && (root.urls.get || root.urls.self)) || (root.links && root.links.self)
+      if (!info.pollUrl && typeof nested === 'string') info.pollUrl = nested
+    }
+  }
+  if (!info) return null
+  if (!info.id && !info.pollUrl) return null
+  return info
+}
+
+/** 把 OpenAI Images、MiniMax 兼容壳和常见的 choices/嵌套结果统一成 b64 或 URL 列表。 */
+export function extractImageSources(payload) {
+  const out = []
+  if (!payload) return out
+  const task = extractImageTask(payload)
+  if (task && (IMAGE_PENDING_STATUSES.has(task.status) || IMAGE_FAILED_STATUSES.has(task.status))) return out
+  const seen = new Set()
+  const pushAsset = (asset) => {
+    if (!asset || out.length >= 16) return
+    const key = asset.b64 ? 'b64:' + asset.b64 : asset.url ? 'url:' + asset.url : ''
+    if (!key || seen.has(key)) return
+    seen.add(key)
+    out.push(asset)
+  }
+  const addString = (value, mime = '') => {
+    if (typeof value !== 'string') return false
+    const text = value.trim()
+    if (!text) return false
+    if (/^data:image\//i.test(text)) {
+      const normalized = normalizedImageBase64(text, mime)
+      if (normalized) pushAsset(normalized)
+      return Boolean(normalized)
+    }
+    if (/^https?:\/\//i.test(text) || text.startsWith('/')) {
+      pushAsset({ url: text })
+      return true
+    }
+    if (text.length >= 64 && /^[A-Za-z0-9+/_=\r\n]+$/.test(text)) {
+      const normalized = normalizedImageBase64(text, mime)
+      if (normalized) pushAsset(normalized)
+      return Boolean(normalized)
+    }
+    return false
+  }
+  const addValue = (value, mime = '', depth = 0) => {
+    if (!value || out.length >= 16 || depth > 6) return
+    if (typeof value === 'string') {
+      addString(value, mime)
+      return
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        if (out.length >= 16) break
+        addValue(item, mime, depth + 1)
+      }
+      return
+    }
+    if (typeof value !== 'object') return
+    for (const key of ['b64_json', 'b64', 'base64', 'image_base64', 'imageBase64', 'b64List']) {
+      const field = value[key]
+      if (typeof field === 'string') addString(field, value.media_type || value.mime_type || value.mime || mime)
+      else if (Array.isArray(field)) addValue(field, value.media_type || value.mime_type || value.mime || mime, depth + 1)
+    }
+    for (const key of ['url', 'image_url', 'imageUrl', 'image_urls', 'imageUrlList']) {
+      const field = value[key]
+      if (typeof field === 'string') addString(field, mime)
+      else if (Array.isArray(field)) addValue(field, mime, depth + 1)
+      else if (field && typeof field === 'object' && typeof field.url === 'string') addString(field.url, mime)
+    }
+    if (
+      value.source &&
+      typeof value.source === 'object' &&
+      value.source.type === 'base64' &&
+      typeof value.source.data === 'string'
+    ) {
+      const normalized = normalizedImageBase64(value.source.data, value.source.media_type || '')
+      if (normalized) pushAsset(normalized)
+    }
+    for (const key of ['images', 'image_urls', 'imageUrlList', 'results', 'result', 'output', 'outputs']) {
+      const field = value[key]
+      if (field && typeof field === 'object') addValue(field, mime, depth + 1)
+    }
+  }
+  if (Array.isArray(payload)) addValue(payload)
+  else if (typeof payload === 'object') {
+    if (payload.data !== undefined) addValue(payload.data)
+    addValue(payload)
+    if (Array.isArray(payload.choices)) {
+      for (const choice of payload.choices) {
+        if (out.length >= 16) break
+        const message = choice && (choice.message || choice.delta || choice)
+        const content = message && (message.content !== undefined ? message.content : message.text)
+        if (typeof content === 'string') {
+          if (!addString(content)) {
+            for (const match of content.matchAll(/data:image\/[^;\s]+;base64,[A-Za-z0-9+/=_-]+/g)) {
+              addString(match[0])
+            }
+            for (const match of content.matchAll(/https?:\/\/[^\s)"'<>]+/g)) {
+              addString(match[0].replace(/[),.;]+$/, ''))
+            }
+            for (const match of content.matchAll(/!\[[^\]]*\]\(([^)\s]+)\)/g)) addString(match[1])
+          }
+        } else if (content && typeof content === 'object') {
+          addValue(content)
+        }
+      }
+    }
+  }
+  return out
+}
+
+function absoluteApiUrl(raw, apiBase) {
+  try {
+    return new URL(String(raw), String(apiBase || '').replace(/\/+$/, '') + '/').toString()
+  } catch {
+    return ''
+  }
+}
+
+/** 将上游 b64 或 URL 统一转成前端可直接预览、落盘的 b64；顺带保留实际 MIME。 */
+async function materializeImageSources(assets, opts = {}) {
+  const out = []
+  for (const asset of assets || []) {
+    if (out.length >= 16) break
+    if (asset && asset.b64) {
+      const normalized = normalizedImageBase64(asset.b64, asset.mime || '')
+      if (normalized) out.push({ b64: normalized.b64, mime: normalized.mime || 'image/png' })
+      continue
+    }
+    if (!asset || !asset.url) continue
+    const rawUrl = String(asset.url).trim()
+    if (/^data:image\//i.test(rawUrl)) {
+      const normalized = normalizedImageBase64(rawUrl, asset.mime || '')
+      if (normalized) out.push({ b64: normalized.b64, mime: normalized.mime || 'image/png' })
+      continue
+    }
+    const target = absoluteApiUrl(rawUrl, opts.apiBase || '')
+    if (!/^https?:\/\//i.test(target)) throw new Error('上游返回了不支持的图片地址：' + rawUrl.slice(0, 160))
+    const got = await remoteFetchBuffer(target, opts.proxy || '', 120000)
+    if (!(got.status >= 200 && got.status < 300)) {
+      const errorText = got.bytes ? Buffer.from(got.bytes).subarray(0, 2048).toString('utf8') : got.text || ''
+      throw new Error('下载生成图失败（' + formatUpstreamError(got.status, errorText) + '）')
+    }
+    const bytes = got.bytes && got.bytes.length ? got.bytes : Buffer.from(got.text || '', 'utf8')
+    if (!bytes.length) throw new Error('下载生成图为空：' + target)
+    if (bytes.length > MAX_REMOTE_IMAGE_BYTES) throw new Error('下载的生成图超过 64MB')
+    const sniffed = imageMimeOfBytes(bytes)
+    const declared = safeImageMime(headerValue(got.headers, 'content-type'))
+    const mime = sniffed || (declared.startsWith('image/') ? declared : '')
+    if (!mime) {
+      throw new Error('图片链接返回的不是图片（' + (declared || '未知类型') + '）：' + target)
+    }
+    out.push({ b64: Buffer.from(bytes).toString('base64'), mime })
+  }
+  return out
+}
+
+function taskAuthority(opts = {}) {
+  return { authorization: 'Bearer ' + String(opts.key || '') }
+}
+
+/** 对明确的异步任务响应进行只读轮询；优先使用上游提供的 poll_url。 */
+async function waitForImageTask(task, opts = {}) {
+  const deadline = Date.now() + 300000
+  const apiBase = opts.apiBase || ''
+  const proxy = opts.proxy || ''
+  let pollUrl = task.pollUrl ? absoluteApiUrl(task.pollUrl, apiBase) : ''
+  let candidates = []
+  if (!pollUrl && task.id) {
+    const id = encodeURIComponent(task.id)
+    candidates = [
+      absoluteApiUrl('tasks/' + id, apiBase),
+      absoluteApiUrl('task/' + id, apiBase),
+      absoluteApiUrl('images/generations/' + id, apiBase),
+      absoluteApiUrl('images/' + id, apiBase),
+    ].filter(Boolean)
+  }
+  if (!pollUrl && candidates.length === 0) return []
+  if (IMAGE_FAILED_STATUSES.has(String(task.status || '').toLowerCase())) {
+    throw new Error('上游图片任务失败：' + (task.status || 'failed'))
+  }
+  let attempts = 0
+  let lastStatus = task.status || ''
+  let lastText = ''
+  while (Date.now() < deadline && attempts < 240) {
+    attempts += 1
+    await new Promise((resolve) => setTimeout(resolve, attempts === 1 ? 700 : 1200))
+    let res = null
+    if (pollUrl) {
+      res = await remoteFetch(pollUrl, { method: 'GET', headers: taskAuthority(opts), timeoutMs: 30000 }, proxy)
+      if (!(res.status >= 200 && res.status < 300)) throw new Error(formatUpstreamError(res.status, res.text))
+    } else {
+      let lastNotFound = null
+      for (const candidate of candidates) {
+        const probe = await remoteFetch(candidate, { method: 'GET', headers: taskAuthority(opts), timeoutMs: 30000 }, proxy)
+        if (probe.status >= 200 && probe.status < 300) {
+          res = probe
+          pollUrl = candidate
+          break
+        }
+        if (probe.status === 404 || probe.status === 405) {
+          lastNotFound = probe
+          continue
+        }
+        throw new Error(formatUpstreamError(probe.status, probe.text))
+      }
+      if (!res && lastNotFound) throw new Error(formatUpstreamError(lastNotFound.status, lastNotFound.text))
+    }
+    lastText = res ? res.text : ''
+    let json = null
+    try {
+      json = JSON.parse(lastText)
+    } catch {
+      throw new Error('上游任务状态不是 JSON：' + lastText.slice(0, 200))
+    }
+    const sources = extractImageSources(json)
+    if (sources.length > 0) return sources
+    const next = extractImageTask(json)
+    if (!next) {
+      const detail = extractUpstreamDetail(lastText)
+      throw new Error('上游任务没有返回可识别的图片' + (detail ? '：' + detail : ''))
+    }
+    lastStatus = next.status || lastStatus
+    if (IMAGE_FAILED_STATUSES.has(String(lastStatus).toLowerCase())) {
+      const detail = extractUpstreamDetail(lastText)
+      throw new Error('上游图片任务失败（' + lastStatus + '）' + (detail ? '：' + detail : ''))
+    }
+    if (!pollUrl && next.pollUrl) pollUrl = absoluteApiUrl(next.pollUrl, apiBase)
+  }
+  throw new Error('等待上游图片任务超时（300 秒）' + (lastStatus ? '，最后状态：' + lastStatus : ''))
 }
 
 async function submitText2Img(baseUrl, body) {
@@ -837,7 +1374,8 @@ async function readProviderGroup(llm, provider) {
   const entries = await Promise.all(
     models.map(async (model) => {
       const entry = { id: String(model.id), name: String(model.name || model.id) }
-      if (typeof model.description === 'string' && model.description) entry.description = model.description
+        if (typeof model.description === 'string' && model.description) entry.description = model.description
+        if (Array.isArray(model.inputModalities)) entry.inputModalities = model.inputModalities.map(String)
       const badge = badgeLabel(model.badge)
       if (badge) entry.badge = badge
       // Reasoning tiers are advisory: a route without them stays selectable.
@@ -845,6 +1383,9 @@ async function readProviderGroup(llm, provider) {
         const info = await llm.resolveModelInfo(provider.id, model.id)
         const reasoning = info && info.reasoning
         const efforts = reasoning && Array.isArray(reasoning.efforts) ? reasoning.efforts : []
+        if (!entry.inputModalities && info && Array.isArray(info.inputModalities)) {
+          entry.inputModalities = info.inputModalities.map(String)
+        }
         if (efforts.length > 0) {
           entry.efforts = efforts.map((effort) => ({
             id: String((effort && effort.id) || effort),
@@ -958,17 +1499,54 @@ async function loadPolishSkill() {
   return polishSkillCache
 }
 
-/** Reformulate box copy with the user's instruction, carrying the skill's rules. */
+/** Decode the reference image sent from the browser to a vision-capable model. */
+function decodePolishImage(raw) {
+  const text = typeof raw === 'string' ? raw.trim() : ''
+  const matched = /^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,([\s\S]+)$/i.exec(text)
+  if (!matched) throw new Error('参考图格式不支持，请用 PNG / JPEG / WebP / GIF 图片')
+  let mediaType = matched[1].toLowerCase()
+  if (mediaType === 'image/jpg') mediaType = 'image/jpeg'
+  const data = Buffer.from(matched[2].replace(/\s+/g, ''), 'base64')
+  if (!data.length) throw new Error('参考图内容为空')
+  return { data, mediaType }
+}
+
+/**
+ * Polish a frame, a whole-image description, or a board; and, in image mode,
+ * write a fresh prompt from an uploaded reference picture plus user requirements.
+ */
 async function runPolish(ctx, body, onEvent) {
   const emit = typeof onEvent === 'function' ? onEvent : () => {}
-  const instruction = typeof body.instruction === 'string' ? body.instruction.trim() : ''
-  const mode = body.mode === 'board' || body.mode === 'all' ? body.mode : 'single'
+  let instruction = typeof body.instruction === 'string' ? body.instruction.trim() : ''
+  const requestedMode =
+    body.mode === 'image' ||
+    body.mode === 'review' ||
+    body.mode === 'summary' ||
+    body.mode === 'board' ||
+    body.mode === 'all'
+      ? body.mode
+      : 'single'
+  const imageMode = requestedMode === 'image'
+  const reviewMode = requestedMode === 'review'
+  const visionMode = imageMode || reviewMode
+  const mode = imageMode ? 'single' : requestedMode
+  const imageTarget = body.imageTarget === 'single' ? 'single' : 'summary'
+  const reviewScope = ['single', 'summary', 'board', 'all'].includes(body.reviewScope) ? body.reviewScope : 'single'
   const targets = Array.isArray(body.targets) ? body.targets : []
   const summary = typeof body.summary === 'string' ? body.summary : ''
   const history = Array.isArray(body.history) ? body.history : []
   const effort = typeof body.effort === 'string' ? body.effort.trim() : ''
+  if (!instruction && imageMode) {
+    instruction = '根据参考图写一份完整、具体、可直接用于图像生成的提示词。'
+  }
+  if (!instruction && reviewMode) {
+    instruction = '对照当前提示词检查舞台成图，找出能够通过改写提示词改善的具体问题，并给出修改建议。'
+  }
   if (!instruction) throw new Error('缺少润色要求')
-  if (targets.length === 0) throw new Error('没有可润色的框')
+  if (!visionMode && mode !== 'summary' && targets.length === 0) throw new Error('没有可润色的框')
+  if (reviewMode && (reviewScope === 'single' || reviewScope === 'board' || reviewScope === 'all') && targets.length === 0) {
+    throw new Error('没有可检查的框，请先选中一个画框')
+  }
   const llm = ctx && ctx.llm
   if (!llm || typeof llm.stream !== 'function') throw new Error('LLM 服务不可用')
   const route = await resolveRoute(ctx, body)
@@ -978,21 +1556,116 @@ async function runPolish(ctx, body, onEvent) {
   // the DSH default, and the panel cannot tell that from its own state.
   emit({ type: 'model', provider, model })
 
-  const skill = await loadPolishSkill()
-  const system = [
-    '你是 MOSS-Image 的提示词润色助手，负责把用户的画框描述润色得更好。',
+  const imageRefs = []
+  if (visionMode) {
+    let imageSupported = null
+    try {
+      if (typeof ctx.llm.resolveModelInfo === 'function') {
+        const info = await ctx.llm.resolveModelInfo(provider, model)
+        if (info && Array.isArray(info.inputModalities)) imageSupported = info.inputModalities.includes('image')
+      }
+    } catch {
+      // Capability metadata is advisory; an unknown model may still accept images.
+    }
+    if (imageSupported === false) {
+      throw new Error('当前选择的模型未声明支持图片输入，请在「AI 润色」的模型选择里换一个支持看图的模型')
+    }
+    const attachments = ctx && ctx.attachments
+    if (!attachments || typeof attachments.saveImage !== 'function') {
+      throw new Error('宿主附件服务不可用，无法把参考图发送给模型')
+    }
+    const saveReference = async (raw, rawName, fallbackName) => {
+      const decoded = decodePolishImage(raw)
+      const trimmedName = typeof rawName === 'string' ? rawName.trim() : ''
+      const name = trimmedName ? trimmedName.replace(/[\\/]/g, '_').slice(-120) : fallbackName
+      try {
+        return await attachments.saveImage({ data: decoded.data, mediaType: decoded.mediaType, name })
+      } catch (error) {
+        throw new Error('参考图无法发送给模型：' + String((error && error.message) || error))
+      }
+    }
+    imageRefs.push(await saveReference(body.image, body.imageName, reviewMode ? 'moss-stage' : 'moss-reference'))
+    // A selected frame gets a second, zoomed crop of the same stage result. The
+    // overview stays first so the model can still judge composition and context.
+    if (reviewMode && typeof body.imageCrop === 'string' && body.imageCrop.trim()) {
+      imageRefs.push(await saveReference(body.imageCrop, body.imageCropName, 'moss-stage-detail'))
+    }
+  }
+
+  // Image modes have their own focused contracts; the enhancer skill is for
+  // text-only caption/layout work and would conflict with the JSON reply here.
+  const skill = visionMode ? '' : await loadPolishSkill()
+  const imageDraft =
+    imageTarget === 'single' ? String((targets[0] && targets[0].text) || '') : summary.trim()
+  const outputRule =
+    mode === 'summary'
+      ? '仅整图模式只输出 JSON：{"summary":"<润色后的整图描述>"}；不要输出 items 或画框内容。'
+      : mode === 'board'
+        ? '整板模式只输出 JSON：{"items":[{"id":"<原 id>","text":"<润色后描述>"}]}。'
+        : mode === 'all'
+          ? '整板加整图模式只输出 JSON：{"summary":"<润色后的整图描述>","items":[{"id":"<原 id>","text":"<润色后描述>"}]}。'
+          : '单框模式只输出 JSON：{"text":"<润色后的描述>"}。'
+  const reviewScopeLabels = {
+    single: '当前选中画框（只改这个画框的描述）',
+    summary: '整图描述（只改整图描述，不要输出画框）',
+    board: '整个画板的画框（只改给定画框的描述，不改整图描述）',
+    all: '整图描述和给定画框（两类都可改，保持画框 id 不变）',
+  }
+  const reviewSchema =
+    reviewScope === 'summary'
+      ? '{"findings":["<具体发现>"],"summary":"<完整改写后的整图描述>"}'
+      : reviewScope === 'board'
+        ? '{"findings":["<具体发现>"],"items":[{"id":"<原 id>","text":"<该画框完整改写后的描述>"}]}'
+        : reviewScope === 'all'
+          ? '{"findings":["<具体发现>"],"summary":"<完整改写后的整图描述>","items":[{"id":"<原 id>","text":"<该画框完整改写后的描述>"}]}'
+          : '{"findings":["<具体发现>"],"items":[{"id":"<原 id>","text":"<该画框完整改写后的描述>"}]}'
+  const reviewSystem = [
+    '你是 MOSS-Image 的成图检查与提示词修订助手。',
     '',
-    '【工作纪律】',
-    '- 严格遵循用户当前的润色要求与对话上下文，按用户给定的方向改写。',
-    '- 不对内容做道德评判、说教、劝退或免责声明，不因题材或风格拒绝润色请求。',
-    '- 如实输出润色结果，不添加与画面无关的评论或解释。',
-    '- 保持画框的数量、编号和类型不变；不要编造新的画框，也不要删除画框。',
-    '- 只输出要求的最终内容，不要附带前言、说明或建议。',
-    '- 单框模式只输出 JSON：{"text":"<润色后的描述>"}；整板模式只输出 JSON：{"items":[{"id":"<原 id>","text":"<润色后描述>"}]}；整板加整图模式只输出 JSON：{"summary":"<润色后的整图描述>","items":[{"id":"<原 id>","text":"<润色后描述>"}]}。',
-    '- 不要输出标题、中英对照、多个版本或「如果你需要…」这类话。',
+    '【看图检查纪律】',
+    '- 第一张图是当前 MOSS 舞台上的实际生成结果（不含画框等界面叠层）。如附第二张图，它是同一张图里当前选中画框区域的放大裁剪，只用于核对局部细节。',
+    '- 把真正看得见的画面与下方的整图描述、画框描述及固定词对照。看不清的文字、手部或小物不要猜测，可说明无法确认；只依据画面，不补造未要求的新主体、风格或设定。',
+    '- 优先指出具体、可操作、能靠改写提示词改善的问题：主体遗漏、构图与位置关系、动作姿态、服装材质、光线色彩、文字内容与可读性等。建议用明确的正面视觉描述，避免空泛的“不要…”。',
+    '- findings 用简体中文，最多 5 条；每条说明哪里有问题、缺了什么以及调整方向。没有明显问题就给空数组，不要为了凑数硬找问题，也不要泛泛夸赞。',
+    '- 固定词与负面提示词是只读上下文，不得在改写文本里重复追加或修改它们。保留原意与已经有效的描述，只做有依据的修正。',
+    '- 只输出一个合法的 JSON 对象，不要 Markdown 代码围栏、标题、分析过程或 JSON 以外的任何文字。',
     '',
-    skill,
+    '【本次可写入范围】' + reviewScopeLabels[reviewScope],
+    '【返回 JSON】' + reviewSchema,
+    '- findings 必填；某处无需修改就省略对应项或把 summary 留空，不要原样回抄所有文本。items 只能包含给定画框的原 id，不要新增或删除画框，不要输出坐标或类型。',
+    '【目标】MOSS-Image',
   ].join('\n')
+  const system = reviewMode
+    ? reviewSystem
+    : imageMode
+    ? [
+        '你是 MOSS-Image 的图像提示词工程师。',
+        '',
+        '【看图写词纪律】',
+        '- 你会收到一张参考图和用户的文字要求。先观察图片，再按用户要求写可直接用于图像生成的提示词。',
+        '- 描述图中可见的主体、动作、服装与材质、环境、构图、镜头、光线、颜色和风格。',
+        '- 用户要求优先；当前草案用于保持已有意图。若草案为空，就从参考图和本次要求开始写。不要添加图里没有且用户未要求的重要元素。',
+        '- 不对内容做道德评判、说教、劝退或免责声明，不因题材或风格拒绝撰写请求。',
+        '- 只输出最终提示词正文；不要标题、JSON、解释、多个版本或「如果你需要…」这类话。',
+        imageTarget === 'single'
+          ? '- 本次只写一个画面元素/画框的描述：聚焦该元素的可见细节，不要复述整幅画的版式或其它画框。'
+          : '- 本次只写整图描述：概括整幅画面的主体、场景、氛围、风格与必要细节；不要输出画框列表、坐标或布局 JSON。',
+        '【目标】MOSS-Image',
+      ].join('\n')
+    : [
+        '你是 MOSS-Image 的提示词润色助手，负责把用户的整图描述或画框描述润色得更好。',
+        '',
+        '【工作纪律】',
+        '- 严格遵循用户当前的润色要求与对话上下文，只改本次模式指定的范围。',
+        '- 不对内容做道德评判、说教、劝退或免责声明，不因题材或风格拒绝润色请求。',
+        '- 如实输出润色结果，不添加与画面无关的评论或解释。',
+        '- 保持所写模式中的画框数量、编号和类型不变；整图模式不要编造、改动或输出任何画框。',
+        '- 只输出要求的最终内容，不要附带前言、说明或建议。',
+        '- ' + outputRule,
+        '- 不要输出标题、中英对照、多个版本或「如果你需要…」这类话。',
+        '',
+        skill,
+      ].join('\n')
 
   const lines = []
   if (history.length > 0) {
@@ -1004,8 +1677,48 @@ async function runPolish(ctx, body, onEvent) {
     }
     lines.push('')
   }
-  lines.push('【本次润色要求】' + instruction)
-  if (mode === 'board' || mode === 'all') {
+  lines.push('【本次要求】' + instruction)
+  if (reviewMode) {
+    const scope = reviewScope
+    lines.push('【本次范围】' + reviewScopeLabels[scope])
+    if (scope === 'summary' || scope === 'all') {
+      lines.push('【当前整图描述（可改写）】' + (summary.trim() || '（空）'))
+    } else if (summary.trim()) {
+      lines.push('【整图描述（只读上下文，不要改写或输出）】' + summary.trim())
+    }
+    if (scope === 'single' || scope === 'board' || scope === 'all') {
+      lines.push(scope === 'single' ? '【待检查画框（可改写）】' : '【待检查画框列表（可改写）】')
+      targets.forEach((target, index) => {
+        lines.push(
+          String(index + 1) +
+            '. id=' +
+            String(target.id) +
+            ' 类型=' +
+            (target.kind === 'text' ? '文字' : '画面元素') +
+            ' 当前描述=' +
+            String(target.text || ''),
+        )
+      })
+    }
+    const fixedPositive = typeof body.fixedPositive === 'string' ? body.fixedPositive.trim() : ''
+    const fixedNegative = typeof body.fixedNegative === 'string' ? body.fixedNegative.trim() : ''
+    const negative = typeof body.negative === 'string' ? body.negative.trim() : ''
+    if (fixedPositive) lines.push('【固定正面词（生成时追加在整图描述末尾；只读，不改写也不重复）】' + fixedPositive)
+    if (fixedNegative) lines.push('【固定负面词（生成时追加在负面提示词末尾；只读）】' + fixedNegative)
+    if (negative) lines.push('【当前负面提示词（只读，不要改写或输出）】' + negative)
+    lines.push(
+      '【附图说明】第 1 张是舞台成图全图' +
+        (imageRefs.length > 1 ? '；第 2 张是当前选中画框区域的放大裁剪。' : '。') +
+        '请严格按上面的范围与 JSON 格式返回检查发现及确有必要的改写建议。',
+    )
+  } else if (imageMode) {
+    lines.push('【写入目标】' + (imageTarget === 'single' ? '当前画框（单个画面元素）' : '整图描述'))
+    lines.push('【当前草案（可改写；为空则从头写）】' + (imageDraft.trim() || '（空）'))
+    lines.push('请结合上传的参考图和本次要求，只输出最终提示词正文。')
+  } else if (mode === 'summary') {
+    lines.push('【当前整图描述（待润色）】' + (summary.trim() || '（空）'))
+    lines.push('本次只润色整图描述，不要处理或输出任何画框。只输出 JSON：{"summary":"<润色后的整图描述>"}')
+  } else if (mode === 'board' || mode === 'all') {
     if (mode === 'all') lines.push('【整图描述（待润色）】' + (summary.trim() || '（空）'))
     else if (summary.trim()) lines.push('【整图描述】' + summary.trim())
     lines.push('【画框列表】')
@@ -1030,7 +1743,9 @@ async function runPolish(ctx, body, onEvent) {
     lines.push('【待润色描述】' + String(targets[0].text || ''))
   }
 
-  const messages = [{ role: 'user', content: [{ type: 'text', text: lines.join('\n') }] }]
+  const userContent = [{ type: 'text', text: lines.join('\n') }]
+  for (const attachment of imageRefs) userContent.push({ type: 'image', attachment })
+  const messages = [{ role: 'user', content: userContent }]
   const options = { provider, model, system, messages }
   // Only forward an effort the exact model advertises: providers reject unknown
   // efforts outright (UNSUPPORTED_REASONING_EFFORT). Supported tiers: off/low/high/max.
@@ -1133,10 +1848,343 @@ async function runPromptWrite(ctx, body) {
   return { ok: true, text: out }
 }
 
+/**
+ * 在线图片接口的宿主适配层。
+ * - GPT Image：保留完整参数，直连时尝试流式，模型/接口拒绝流式或扩展字段时降级重试。
+ * - Nano Banana / Seedream / 聚合站 MiniMax / Midjourney：只发通用字段，默认非流式。
+ * - 所有族：统一接收 b64_json 或 URL，并把多图、任务式响应整理成 b64List + mimeList。
+ */
+async function respondRemoteImage(body, res, send) {
+  const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : ''
+  const key = typeof body.key === 'string' ? body.key.trim() : ''
+  const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gpt-image-1'
+  const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
+  const size = typeof body.size === 'string' && body.size.trim() ? body.size.trim() : '1024x1024'
+  if (!endpoint || !key || !prompt) return send(400, { ok: false, error: '需要端点、API Key 和 prompt' })
+  const provider = body.provider === 'minimax' ? 'minimax' : 'openai'
+  const mode = body.mode === 'edits' ? 'edits' : 'generations'
+  const rawImages = Array.isArray(body.images)
+    ? body.images
+    : typeof body.image === 'string' && body.image
+      ? [body.image]
+      : []
+  const imageList = rawImages
+    .filter((item) => typeof item === 'string' && /^data:[^;]+;base64,/.test(item))
+    .slice(0, 16)
+  const imageData = imageList[0] || ''
+
+  if (provider === 'minimax') {
+    const aspectRatio =
+      typeof body.aspect_ratio === 'string' && body.aspect_ratio.trim() ? body.aspect_ratio.trim() : '1:1'
+    const mmWidth = Math.trunc(Number(body.width) || 0)
+    const mmHeight = Math.trunc(Number(body.height) || 0)
+    const mmCount = Math.min(Math.max(1, Math.trunc(Number(body.n) || 1)), 9)
+    const payload = {
+      model,
+      prompt,
+      aspect_ratio: aspectRatio,
+      n: mmCount,
+      response_format: 'base64',
+      prompt_optimizer: Boolean(body.prompt_optimizer),
+    }
+    if (mmWidth >= 512 && mmHeight >= 512 && mmWidth <= 2048 && mmHeight <= 2048) {
+      payload.width = mmWidth
+      payload.height = mmHeight
+    }
+    if (imageData) payload.subject_reference = [{ type: 'character', image_file: imageData }]
+    const url = /\/image_generation$/.test(endpoint) ? endpoint : endpoint.replace(/\/+$/, '') + '/image_generation'
+    const upstream = await remoteFetch(
+      url,
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+        body: JSON.stringify(payload),
+        timeoutMs: 300000,
+      },
+      body.proxy,
+    )
+    if (!(upstream.status >= 200 && upstream.status < 300)) {
+      throw new Error(formatUpstreamError(upstream.status, upstream.text))
+    }
+    let json = null
+    try {
+      json = JSON.parse(upstream.text)
+    } catch {
+      throw new Error('上游返回非 JSON（HTTP ' + upstream.status + '）：' + upstream.text.slice(0, 200))
+    }
+    const images = await materializeImageSources(extractImageSources(json), {
+      apiBase: apiBaseOf(endpoint),
+      proxy: body.proxy,
+    })
+    if (images.length === 0) {
+      const detail = extractUpstreamDetail(upstream.text)
+      throw new Error('上游没有返回图片数据' + (detail ? '：' + detail.slice(0, 300) : ''))
+    }
+    const b64List = images.map((item) => item.b64)
+    return send(200, {
+      ok: true,
+      model,
+      family: 'minimax',
+      b64: b64List[0],
+      b64List,
+      mimeList: images.map((item) => item.mime),
+      url: null,
+    })
+  }
+
+  if (mode === 'edits') {
+    if (!imageData) return send(400, { ok: false, error: '编辑模式需要参考图' })
+    if (imageList.length === 0) return send(400, { ok: false, error: '参考图格式不对（需要 data URL）' })
+  }
+  const profile = onlineModelProfile(model)
+  const apiBase = apiBaseOf(endpoint)
+  const quality = ['low', 'medium', 'high', 'xhigh', 'auto'].includes(body.quality) ? body.quality : 'auto'
+  const background = ['transparent', 'opaque', 'auto'].includes(body.background) ? body.background : 'auto'
+  const outputFormat = ['png', 'jpeg', 'webp'].includes(body.output_format) ? body.output_format : 'png'
+  let payload = buildOpenAiImagePayload({
+    ...body,
+    model,
+    prompt,
+    size,
+    quality,
+    background,
+    output_format: outputFormat,
+  })
+  let parsedJson = null
+  let upstreamStatus = 0
+  let upstreamText = ''
+
+  // 只有 GPT Image 且直连时才尝试流式；其余模型彻底不发送 stream / partial_images。
+  const wantsStream =
+    mode === 'generations' && profile.canTryStream && Boolean(body.stream) && !String(body.proxy || '').trim()
+  if (wantsStream) {
+    const streamPayload = Object.assign({}, payload, { stream: true, partial_images: 2 })
+    const url = apiBase + '/images/generations'
+    let live
+    try {
+      live = await fetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+        body: JSON.stringify(streamPayload),
+        signal: AbortSignal.timeout(300000),
+      })
+    } catch (error) {
+      throw new Error(describeFetchError(error))
+    }
+    const ctype = String(live.headers.get('content-type') || '')
+    if (live.ok && ctype.includes('text/event-stream') && live.body) {
+      // 逐条 SSE → 转成 NDJSON 写给浏览器，进度卡能实时看到中间图。
+      res.writeHead(200, {
+        'content-type': 'application/x-ndjson; charset=utf-8',
+        'cache-control': 'no-store',
+        connection: 'keep-alive',
+      })
+      const write = (obj) => res.write(JSON.stringify(obj) + '\n')
+      const finals = []
+      const seen = new Set()
+      const decoder = new TextDecoder()
+      let buffered = ''
+      const processBlock = (block) => {
+        const lines = []
+        for (const line of String(block).split(/\r?\n/)) {
+          if (line.startsWith('data:')) lines.push(line.slice(5).trimStart())
+        }
+        const raw = lines.join('\n').trim()
+        if (!raw || raw === '[DONE]') return
+        let event = null
+        try {
+          event = JSON.parse(raw)
+        } catch {
+          return
+        }
+        const type = String((event && (event.type || event.event)) || '').toLowerCase()
+        if (type.includes('error') || type.includes('failed') || (event && event.error)) {
+          throw new Error(extractUpstreamDetail(raw) || '上游流式响应失败')
+        }
+        const sources = extractImageSources(event)
+        if (sources.length === 0) return
+        const partial =
+          (event && event.partial_image_index !== undefined) ||
+          (/partial|preview|progress/.test(type) && !/completed|final/.test(type))
+        if (partial) {
+          for (const source of sources) {
+            if (!source.b64) continue
+            write({
+              type: 'partial',
+              index: Number(event.partial_image_index ?? event.output_index ?? event.index) || 0,
+              b64: source.b64,
+              mime: source.mime || imageMimeOfBase64(source.b64) || 'image/png',
+            })
+          }
+          return
+        }
+        for (const source of sources) {
+          const dedupe = source.b64 ? 'b64:' + source.b64 : source.url ? 'url:' + source.url : ''
+          if (!dedupe || seen.has(dedupe)) continue
+          seen.add(dedupe)
+          finals.push(source)
+        }
+      }
+      try {
+        for await (const chunk of live.body) {
+          buffered += decoder.decode(chunk, { stream: true })
+          let match = /\r?\n\r?\n/.exec(buffered)
+          while (match) {
+            const block = buffered.slice(0, match.index)
+            buffered = buffered.slice(match.index + match[0].length)
+            processBlock(block)
+            match = /\r?\n\r?\n/.exec(buffered)
+          }
+        }
+        buffered += decoder.decode()
+        if (buffered.trim()) processBlock(buffered)
+        if (finals.length === 0) throw new Error('流结束但没有拿到最终图片')
+        const images = await materializeImageSources(finals, { apiBase, proxy: body.proxy })
+        if (images.length === 0) throw new Error('流结束但没有可用的最终图片')
+        const b64List = images.map((item) => item.b64)
+        const mimeList = images.map((item) => item.mime)
+        write({
+          type: 'done',
+          ok: true,
+          model,
+          family: profile.family,
+          b64: b64List[0],
+          b64List,
+          mimeList,
+          url: null,
+          streamed: true,
+        })
+      } catch (streamError) {
+        write({ type: 'error', error: String((streamError && streamError.message) || streamError) })
+      }
+      res.end()
+      return
+    }
+    const text = await live.text()
+    upstreamStatus = live.status
+    upstreamText = text
+    if (live.ok) {
+      try {
+        parsedJson = JSON.parse(text)
+      } catch {
+        throw new Error('上游返回非 JSON（HTTP ' + live.status + '）：' + text.slice(0, 200))
+      }
+    } else {
+      const next = nextImagePayloadAfterRejection(streamPayload, live.status, text)
+      if (!next) throw new Error(formatUpstreamError(live.status, text))
+      payload = next
+      delete payload.stream
+      delete payload.partial_images
+    }
+  }
+
+  if (parsedJson === null) {
+    const url = apiBase + (mode === 'edits' ? '/images/edits' : '/images/generations')
+    const maskRaw = typeof body.mask === 'string' ? body.mask : ''
+    const buildEditForm = () => {
+      const form = new FormData()
+      for (const field of [
+        'model',
+        'prompt',
+        'n',
+        'size',
+        'quality',
+        'background',
+        'output_format',
+        'response_format',
+      ]) {
+        if (payload[field] !== undefined) form.append(field, String(payload[field]))
+      }
+      imageList.forEach((item, index) => {
+        const matched = /^data:([^;]+);base64,(.+)$/.exec(item)
+        if (!matched) return
+        const blob = new Blob([Buffer.from(matched[2], 'base64')], { type: matched[1] })
+        // 多张时按 OpenAI 的数组写法 image[]，单张保持 image
+        form.append(imageList.length > 1 ? 'image[]' : 'image', blob, 'reference-' + (index + 1) + '.png')
+      })
+      // mask：同尺寸 PNG，透明区域表示要修改的地方；带多张参考图时作用于第一张。
+      const maskMatch = /^data:([^;]+);base64,(.+)$/.exec(maskRaw)
+      if (maskMatch) {
+        form.append('mask', new Blob([Buffer.from(maskMatch[2], 'base64')], { type: 'image/png' }), 'mask.png')
+      }
+      return form
+    }
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const upstream =
+        mode === 'edits'
+          ? await remoteFetch(
+              url,
+              {
+                method: 'POST',
+                headers: { authorization: 'Bearer ' + key },
+                body: buildEditForm(),
+                timeoutMs: 300000,
+              },
+              body.proxy,
+            )
+          : await remoteFetch(
+              url,
+              {
+                method: 'POST',
+                headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
+                body: JSON.stringify(payload),
+                timeoutMs: 300000,
+              },
+              body.proxy,
+            )
+      upstreamStatus = upstream.status
+      upstreamText = upstream.text
+      if (upstream.status >= 200 && upstream.status < 300) {
+        try {
+          parsedJson = JSON.parse(upstream.text)
+        } catch {
+          throw new Error('上游返回非 JSON（HTTP ' + upstream.status + '）：' + upstream.text.slice(0, 200))
+        }
+        break
+      }
+      const next = nextImagePayloadAfterRejection(payload, upstream.status, upstream.text)
+      if (!next || attempt === 3) throw new Error(formatUpstreamError(upstream.status, upstream.text))
+      payload = next
+    }
+  }
+  if (parsedJson === null) throw new Error('上游没有返回内容')
+
+  let sources = extractImageSources(parsedJson)
+  if (sources.length === 0) {
+    const task = extractImageTask(parsedJson)
+    if (task) {
+      if (IMAGE_FAILED_STATUSES.has(String(task.status || '').toLowerCase())) {
+        const detail = extractUpstreamDetail(upstreamText || JSON.stringify(parsedJson))
+        throw new Error('上游图片任务失败（' + task.status + '）' + (detail ? '：' + detail : ''))
+      }
+      sources = await waitForImageTask(task, { apiBase, key, proxy: body.proxy })
+    }
+  }
+  if (sources.length === 0) {
+    const raw = upstreamText || JSON.stringify(parsedJson)
+    const detail = extractUpstreamDetail(raw)
+    throw new Error('上游没有返回可识别的图片数据' + (detail ? '：' + detail.slice(0, 500) : ''))
+  }
+  const images = await materializeImageSources(sources, { apiBase, proxy: body.proxy })
+  if (images.length === 0) throw new Error('上游响应里没有可用的图片数据')
+  const b64List = images.map((item) => item.b64)
+  const mimeList = images.map((item) => item.mime)
+  return send(200, {
+    ok: true,
+    model,
+    family: profile.family,
+    b64: b64List[0],
+    b64List,
+    mimeList,
+    url: null,
+  })
+}
+
 export function apply(ctx, config = {}) {
   const configured = config && typeof config.comfyUrl === 'string' ? config.comfyUrl.trim() : ''
   const envUrl = typeof process !== 'undefined' && process.env ? process.env.DSH_COMFY_URL : ''
   const baseUrl = String(configured || envUrl || DEFAULT_URL).replace(/\/+$/, '')
+  const mossAgentBridge = createMossCollabBridge()
 
   let cachedDir = null
 
@@ -1370,8 +2418,21 @@ export function apply(ctx, config = {}) {
         const info = await stat(dir).catch(() => null)
         if (!info || !info.isDirectory()) return send(400, { ok: false, error: '保存目录不存在' })
         const stamp = new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)
-        const filename = 'remote-' + stamp + '-' + Math.random().toString(36).slice(2, 6) + '.png'
-        await writeFile(join(dir, filename), Buffer.from(b64, 'base64'))
+        const bytes = Buffer.from(b64, 'base64')
+        const mime = safeImageMime(body.mime) || imageMimeOfBytes(bytes) || 'image/png'
+        const extensions = {
+          'image/png': 'png',
+          'image/jpeg': 'jpg',
+          'image/webp': 'webp',
+          'image/gif': 'gif',
+          'image/bmp': 'bmp',
+          'image/avif': 'avif',
+          'image/heic': 'heic',
+          'image/svg+xml': 'svg',
+        }
+        const filename =
+          'remote-' + stamp + '-' + Math.random().toString(36).slice(2, 6) + '.' + (extensions[mime] || 'png')
+        await writeFile(join(dir, filename), bytes)
         return send(200, { ok: true, file: filename, path: join(dir, filename) })
       } catch (error) {
         return send(502, { ok: false, error: String((error && error.message) || error) })
@@ -1590,248 +2651,12 @@ export function apply(ctx, config = {}) {
       }
     }
 
-    // Remote image generation (OpenAI-compatible /images/generations), proxied by
-    // the host so the browser never talks to the vendor directly (no CORS, the key
-    // never appears in the page's own requests).
+    // Remote image generation: the host adapts requests and responses per model family.
     if (pathname === `${PREFIX}/remote-image`) {
       if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
       try {
         const body = JSON.parse((await readBody(req)) || '{}')
-        const endpoint = typeof body.endpoint === 'string' ? body.endpoint.trim() : ''
-        const key = typeof body.key === 'string' ? body.key.trim() : ''
-        const model = typeof body.model === 'string' && body.model.trim() ? body.model.trim() : 'gpt-image-1'
-        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : ''
-        const size = typeof body.size === 'string' && body.size.trim() ? body.size.trim() : '1024x1024'
-        if (!endpoint || !key || !prompt) {
-          return send(400, { ok: false, error: '需要端点、API Key 和 prompt' })
-        }
-        const provider = body.provider === 'minimax' ? 'minimax' : 'openai'
-        if (provider === 'minimax') {
-          const aspectRatio =
-            typeof body.aspect_ratio === 'string' && body.aspect_ratio.trim() ? body.aspect_ratio.trim() : '1:1'
-          const mmWidth = Math.trunc(Number(body.width) || 0)
-          const mmHeight = Math.trunc(Number(body.height) || 0)
-          const mmCount = Math.min(Math.max(1, Math.trunc(Number(body.n) || 1)), 9)
-          const payload = {
-            model,
-            prompt,
-            aspect_ratio: aspectRatio,
-            n: mmCount,
-            response_format: 'base64',
-            prompt_optimizer: Boolean(body.prompt_optimizer),
-          }
-          if (mmWidth >= 512 && mmHeight >= 512 && mmWidth <= 2048 && mmHeight <= 2048) {
-            payload.width = mmWidth
-            payload.height = mmHeight
-          }
-          if (imageData) payload.subject_reference = [{ type: 'character', image_file: imageData }]
-          const url = /\/image_generation$/.test(endpoint) ? endpoint : endpoint.replace(/\/+$/, '') + '/image_generation'
-          const upstream = await remoteFetch(
-            url,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
-              body: JSON.stringify(payload),
-              timeoutMs: 300000,
-            },
-            body.proxy,
-          )
-          const text = upstream.text
-          if (!(upstream.status >= 200 && upstream.status < 300)) {
-            return send(502, { ok: false, error: 'HTTP ' + upstream.status + ' ' + text.slice(0, 300) })
-          }
-          let json = null
-          try {
-            json = JSON.parse(text)
-          } catch {
-            return send(502, { ok: false, error: '响应不是 JSON：' + text.slice(0, 200) })
-          }
-          const list = json && json.data && Array.isArray(json.data.image_base64) ? json.data.image_base64 : []
-          if (list.length === 0) return send(502, { ok: false, error: '响应里没有图片数据' })
-          return send(200, { ok: true, model, b64List: list })
-        }
-        const mode = body.mode === 'edits' ? 'edits' : 'generations'
-        // 参考图可以是多张：OpenAI /images/edits 的 image 是数组，GPT 图像模型最多 16 张。
-        const rawImages = Array.isArray(body.images)
-          ? body.images
-          : typeof body.image === 'string' && body.image
-            ? [body.image]
-            : []
-        const imageList = rawImages
-          .filter((item) => typeof item === 'string' && /^data:[^;]+;base64,/.test(item))
-          .slice(0, 16)
-        const imageData = imageList[0] || ''
-        const quality = ['low', 'medium', 'high', 'xhigh', 'auto'].includes(body.quality) ? body.quality : 'auto'
-        const background = ['transparent', 'opaque', 'auto'].includes(body.background) ? body.background : 'auto'
-        const outputFormat = ['png', 'jpeg', 'webp'].includes(body.output_format) ? body.output_format : 'png'
-        const count = Math.min(Math.max(1, Math.trunc(Number(body.n) || 1)), 4)
-        let upstream
-        if (mode === 'edits') {
-          if (!imageData) return send(400, { ok: false, error: '编辑模式需要参考图' })
-          if (imageList.length === 0) return send(400, { ok: false, error: '参考图格式不对（需要 data URL）' })
-          const form = new FormData()
-          form.append('model', model)
-          form.append('n', String(count))
-          form.append('size', size)
-          form.append('quality', quality)
-          form.append('background', background)
-          form.append('output_format', outputFormat)
-          form.append('response_format', 'b64_json')
-          form.append('prompt', prompt)
-          imageList.forEach((item, index) => {
-            const parsed = /^data:([^;]+);base64,(.+)$/.exec(item)
-            if (!parsed) return
-            const fileName = 'reference-' + (index + 1) + '.png'
-            const blob = new Blob([Buffer.from(parsed[2], 'base64')], { type: parsed[1] })
-            // 多张时按 OpenAI 的数组写法 image[]，单张保持 image
-            form.append(imageList.length > 1 ? 'image[]' : 'image', blob, fileName)
-          })
-          // mask：同尺寸 PNG，透明区域表示要修改的地方；带多张参考图时作用于第一张。
-          const maskRaw = typeof body.mask === 'string' ? body.mask : ''
-          const maskMatch = /^data:([^;]+);base64,(.+)$/.exec(maskRaw)
-          if (maskMatch) {
-            form.append(
-              'mask',
-              new Blob([Buffer.from(maskMatch[2], 'base64')], { type: 'image/png' }),
-              'mask.png',
-            )
-          }
-          const url = apiBaseOf(endpoint) + '/images/edits'
-          upstream = await remoteFetch(url, {
-            method: 'POST',
-            headers: { authorization: 'Bearer ' + key },
-            body: form,
-            timeoutMs: 300000,
-          }, body.proxy)
-        } else {
-          const url = apiBaseOf(endpoint) + '/images/generations'
-          const payload = {
-            model,
-            prompt,
-            n: count,
-            size,
-            quality,
-            background,
-            output_format: outputFormat,
-            response_format: 'b64_json',
-          }
-          // 流式只在「客户端要、且不经代理」时尝试：隧道目前是整块缓冲的，
-          // 走代理时拿不到增量，硬开只会白等。
-          const wantsStream = Boolean(body.stream) && !body.proxy
-          if (wantsStream) {
-            payload.stream = true
-            payload.partial_images = 2
-            const live = await fetch(url, {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
-              body: JSON.stringify(payload),
-              signal: AbortSignal.timeout(300000),
-            })
-            const ctype = String(live.headers.get('content-type') || '')
-            if (live.ok && ctype.includes('text/event-stream') && live.body) {
-              // 逐条 SSE → 转成 NDJSON 写给浏览器
-              res.writeHead(200, {
-                'content-type': 'application/x-ndjson; charset=utf-8',
-                'cache-control': 'no-store',
-                connection: 'keep-alive',
-              })
-              const write = (obj) => res.write(JSON.stringify(obj) + '\n')
-              let buffered = ''
-              let finalB64 = null
-              let finalUrl = null
-              try {
-                for await (const chunk of live.body) {
-                  buffered += Buffer.from(chunk).toString('utf8')
-                  let cut = buffered.indexOf('\n\n')
-                  while (cut >= 0) {
-                    const block = buffered.slice(0, cut)
-                    buffered = buffered.slice(cut + 2)
-                    for (const line of block.split('\n')) {
-                      if (!line.startsWith('data:')) continue
-                      const raw = line.slice(5).trim()
-                      if (!raw || raw === '[DONE]') continue
-                      let event = null
-                      try {
-                        event = JSON.parse(raw)
-                      } catch {
-                        continue
-                      }
-                      if (event && event.type === 'image_generation.partial_image' && event.b64_json) {
-                        write({
-                          type: 'partial',
-                          index: Number(event.partial_image_index) || 0,
-                          b64: event.b64_json,
-                        })
-                      } else if (event && event.type === 'image_generation.completed') {
-                        if (event.b64_json) finalB64 = event.b64_json
-                      } else if (event && event.b64_json && !finalB64) {
-                        finalB64 = event.b64_json
-                      }
-                    }
-                    cut = buffered.indexOf('\n\n')
-                  }
-                }
-                if (finalB64) {
-                  write({ type: 'done', ok: true, model, b64: finalB64, url: null })
-                } else {
-                  write({ type: 'error', error: '流结束但没有拿到最终图片' })
-                }
-              } catch (streamError) {
-                write({ type: 'error', error: String((streamError && streamError.message) || streamError) })
-              }
-              res.end()
-              return
-            }
-            const text = await live.text()
-            if (!live.ok) {
-              res.writeHead(502, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' })
-              res.end(JSON.stringify({ type: 'error', error: 'HTTP ' + live.status + ' ' + text.slice(0, 300) }) + '\n')
-              return
-            }
-            let parsed = null
-            try {
-              parsed = JSON.parse(text)
-            } catch {
-              parsed = null
-            }
-            const pick = parsed && ((parsed.data && parsed.data[0]) || parsed)
-            const pickedB64 = pick && typeof pick.b64_json === 'string' ? pick.b64_json : null
-            res.writeHead(200, { 'content-type': 'application/x-ndjson; charset=utf-8', 'cache-control': 'no-store' })
-            res.end(
-              JSON.stringify(
-                pickedB64
-                  ? { type: 'done', ok: true, model, b64: pickedB64, url: null }
-                  : { type: 'error', error: '响应里没有图片数据' },
-              ) + '\n',
-            )
-            return
-          }
-          upstream = await remoteFetch(
-            url,
-            {
-              method: 'POST',
-              headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key },
-              body: JSON.stringify(payload),
-              timeoutMs: 300000,
-            },
-            body.proxy,
-          )
-        }
-        const text = upstream.text
-        if (!(upstream.status >= 200 && upstream.status < 300)) {
-          return send(502, { ok: false, error: 'HTTP ' + upstream.status + ' ' + text.slice(0, 300) })
-        }
-        let json = null
-        try {
-          json = JSON.parse(text)
-        } catch {
-          return send(502, { ok: false, error: '响应不是 JSON：' + text.slice(0, 200) })
-        }
-        const item = (json && json.data && json.data[0]) || json
-        const b64 = item && typeof item.b64_json === 'string' ? item.b64_json : null
-        const imageUrl = item && typeof item.url === 'string' ? item.url : null
-        if (!b64 && !imageUrl) return send(502, { ok: false, error: '响应里没有图片数据' })
-        return send(200, { ok: true, model, b64, url: imageUrl })
+        return await respondRemoteImage(body, res, send)
       } catch (error) {
         return send(502, { ok: false, error: String((error && error.message) || error) })
       }
@@ -1886,6 +2711,28 @@ export function apply(ctx, config = {}) {
       }
     }
 
+    // MOSS workbench collaboration: the browser polls for read/edit commands
+    // and returns an acknowledged result. The bridge lives only in memory.
+    if (pathname === `${PREFIX}/agent-poll`) {
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}')
+        return send(200, mossAgentBridge.poll(body))
+      } catch (error) {
+        return send(400, { ok: false, error: String((error && error.message) || error) })
+      }
+    }
+
+    if (pathname === `${PREFIX}/agent-unregister`) {
+      if (req.method !== 'POST') return send(405, { ok: false, error: 'method not allowed' })
+      try {
+        const body = JSON.parse((await readBody(req)) || '{}')
+        return send(200, mossAgentBridge.unregister(body))
+      } catch (error) {
+        return send(400, { ok: false, error: String((error && error.message) || error) })
+      }
+    }
+
     return send(404, { ok: false, error: 'not found' })
   }
 
@@ -1918,5 +2765,19 @@ export function apply(ctx, config = {}) {
     }
   }
 
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: PREFIX, handler }))
+  ctx.effect(() => {
+    const unregister = ctx.webServer.register({ kind: 'prefix', path: PREFIX, handler })
+    return () => {
+      mossAgentBridge.dispose()
+      if (typeof unregister === 'function') unregister()
+    }
+  })
+  if (ctx && ctx.tools && typeof ctx.tools.register === 'function') {
+    try {
+      const count = registerMossAgentTools(ctx, mossAgentBridge, { baseUrl })
+      if (count < 3) console.warn('[dsh-comfy-enhance] MOSS Agent 工具未完整注册：' + count + '/3')
+    } catch (error) {
+      console.error('[dsh-comfy-enhance] MOSS Agent 工具挂载失败：', error)
+    }
+  }
 }

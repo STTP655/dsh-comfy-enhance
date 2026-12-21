@@ -40,6 +40,41 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener('keydown', onKey)
       }, [open])
     }
+
+    /**
+     * Keep a dialog mounted for its CSS exit animation. Without this a modal
+     * disappears in one frame when its parent flips `open` to false.
+     */
+    function useDialogPresence(open, duration = 170) {
+      const reduced = useReducedMotion()
+      const [shown, setShown] = useState(Boolean(open))
+      const [closing, setClosing] = useState(false)
+      const shownRef = useRef(Boolean(open))
+      useEffect(() => {
+        if (open) {
+          shownRef.current = true
+          setShown(true)
+          setClosing(false)
+          return undefined
+        }
+        if (!shownRef.current) return undefined
+        if (reduced) {
+          shownRef.current = false
+          setShown(false)
+          setClosing(false)
+          return undefined
+        }
+        setClosing(true)
+        const timer = setTimeout(() => {
+          shownRef.current = false
+          setShown(false)
+          setClosing(false)
+        }, duration)
+        return () => clearTimeout(timer)
+      }, [open, duration, reduced])
+      return { shown, closing }
+    }
+
     // Portals let the full-screen viewer escape the sidebar's zoom container.
     let createPortal = null
     try {
@@ -176,7 +211,15 @@ window.__ModuleLoader__.load({
         workspaceCanvasRuler: false,
         workspaceTheme: 'auto',
         workspaceFile: '',
+        workspaceCollapsedSections: {},
+        mossAgentAccess: 'off',
+        mossAgentAllowGenerate: false,
         workspacePolishEffort: '',
+        // MOSS board prompt presets. The editable summary/negative stay untouched;
+        // the selected preset is appended only when the generation is submitted.
+        mossPromptPresets: [],
+        mossPresetActiveId: '',
+        mossPresetEnabled: true,
         canvasWorkspace: true,
         canvasModels: Object.assign({}, DEFAULT_CANVAS_MODELS),
         workspaceCanvasModels: Object.assign({}, DEFAULT_CANVAS_MODELS),
@@ -279,8 +322,14 @@ window.__ModuleLoader__.load({
                 ? parsed.workspaceTheme
                 : 'auto',
               workspaceFile: typeof parsed.workspaceFile === 'string' ? parsed.workspaceFile : '',
+              mossAgentAccess: ['off', 'read', 'write'].includes(parsed.mossAgentAccess) ? parsed.mossAgentAccess : 'off',
+              mossAgentAllowGenerate: parsed.mossAgentAllowGenerate === true,
               workspacePolishEffort:
                 typeof parsed.workspacePolishEffort === 'string' ? parsed.workspacePolishEffort : '',
+              mossPromptPresets: cleanMossPresetList(parsed.mossPromptPresets),
+              mossPresetActiveId:
+                typeof parsed.mossPresetActiveId === 'string' ? parsed.mossPresetActiveId : '',
+              mossPresetEnabled: parsed.mossPresetEnabled !== false,
               canvasWorkspace: parsed.canvasWorkspace !== false,
               canvasModels: normalizeModels(parsed.canvasModels),
               workspaceCanvasModels: normalizeModels(parsed.workspaceCanvasModels),
@@ -306,12 +355,15 @@ window.__ModuleLoader__.load({
         get: () => state,
         set(key, value) {
           state = { ...state, [key]: value }
+          let persisted = false
           try {
             localStorage.setItem(PREF_KEY, JSON.stringify(state))
+            persisted = true
           } catch {
             // Storage may be unavailable; the in-memory value still applies.
           }
           for (const listener of [...listeners]) listener()
+          return persisted
         },
         subscribe(listener) {
           listeners.add(listener)
@@ -1828,6 +1880,1060 @@ window.__ModuleLoader__.load({
       return head + ', ' + body
     }
 
+    /** Normalize user-saved prompt presets read from localStorage. */
+    function cleanMossPresetList(raw) {
+      const used = new Set()
+      return (Array.isArray(raw) ? raw : [])
+        .filter((item) => item && typeof item === 'object')
+        .slice(0, 50)
+        .map((item, index) => {
+          let id = typeof item.id === 'string' && item.id.trim() ? item.id.trim() : 'moss-preset-' + (index + 1)
+          while (used.has(id)) id += '-' + (index + 1)
+          used.add(id)
+          const name =
+            typeof item.name === 'string' && item.name.trim() ? item.name.trim() : '预设 ' + (index + 1)
+          return {
+            id,
+            name,
+            positive: typeof item.positive === 'string' ? item.positive : '',
+            negative: typeof item.negative === 'string' ? item.negative : '',
+          }
+        })
+    }
+
+    /**
+     * Append a pinned snippet at the tail. The editor keeps only the user's
+     * text; this joined version is used for submission and preview only.
+     */
+    function appendPresetText(base, suffix) {
+      const body = String(base || '').trim().replace(/[\s,，]+$/u, '')
+      const tail = String(suffix || '').trim().replace(/^[\s,，]+|[\s,，]+$/gu, '')
+      if (!tail) return body
+      if (!body) return tail
+      return body + (/[。.!！?？;；]$/u.test(body) ? '\n' : ', ') + tail
+    }
+
+    // ---- MOSS workbench <-> session agent collaboration helpers ----------------
+    function collabError(code, message) {
+      const error = new Error(message)
+      error.code = code
+      return error
+    }
+
+    /** Small deterministic content fingerprint; version tokens, not security hashes. */
+    function collabHash(value) {
+      const text = String(value === undefined ? '' : value)
+      let hash = 2166136261
+      for (let index = 0; index < text.length; index++) {
+        hash ^= text.charCodeAt(index)
+        hash = Math.imul(hash, 16777619)
+      }
+      return (hash >>> 0).toString(16).padStart(8, '0') + '-' + text.length.toString(36)
+    }
+
+    function collabFieldVersion(field, text) {
+      return 'f-' + collabHash(String(field) + '\u0000' + String(text || ''))
+    }
+
+    function collabSettingsVersion(models) {
+      try {
+        return 'm-' + collabHash(JSON.stringify(models || {}))
+      } catch {
+        return 'm-invalid'
+      }
+    }
+
+    function collabWorkspaceRevision(state) {
+      try {
+        return (
+          'w-' +
+          collabHash(
+            JSON.stringify({
+              file: state.file || '',
+              loadGeneration: state.loadGeneration || 0,
+              summary: state.summary || '',
+              negative: state.negative || '',
+              boxes: state.boxes || [],
+              size: state.size || null,
+              ratio: state.ratio || '',
+              megapixels: state.megapixels || 0,
+              multiple: state.multiple || 0,
+              referenceUrl: state.referenceUrl || '',
+              canvasModels: state.canvasModels || {},
+              mossPromptPresets: state.mossPromptPresets || [],
+              mossPresetActiveId: state.mossPresetActiveId || '',
+              mossPresetEnabled: state.mossPresetEnabled !== false,
+            }),
+          )
+        )
+      } catch {
+        return 'w-invalid'
+      }
+    }
+
+    /** Paragraphs derive from the live plain text; they are never stored back into it. */
+    function collabPromptBlocks(field, text) {
+      const source = String(text || '')
+      const pieces = source.split(/((?:\r?\n[ \t]*){2,})/)
+      const blocks = []
+      let offset = 0
+      for (let index = 0; index < pieces.length; index++) {
+        const raw = pieces[index] || ''
+        if (index % 2 === 0 && raw.trim()) {
+          const lead = (raw.match(/^\s+/) || [''])[0].length
+          const tail = (raw.match(/\s+$/) || [''])[0].length
+          const start = offset + Math.min(lead, raw.length)
+          const end = offset + Math.max(start - offset, raw.length - tail)
+          if (end > start) {
+            const body = source.slice(start, end)
+            blocks.push({
+              key: field + ':' + (blocks.length + 1),
+              field,
+              index: blocks.length + 1,
+              start,
+              end,
+              chars: body.length,
+              preview: body.replace(/\s+/g, ' ').slice(0, 110),
+            })
+          }
+        }
+        offset += raw.length
+      }
+      return blocks
+    }
+
+    /**
+     * Validate and apply a batch against the original immutable field values.
+     * Every replacement must be unique, in an allowed writable field, and at the
+     * version the agent actually read. Nothing is applied on any failure.
+     */
+    function collabApplyPromptEdits(originals, edits) {
+      if (!Array.isArray(edits) || edits.length === 0) throw collabError('INVALID_EDITS', '没有可应用的替换。')
+      const grouped = { summary: [], negative: [] }
+      for (const edit of edits) {
+        if (!edit || (edit.field !== 'summary' && edit.field !== 'negative')) {
+          throw collabError('FIELD_NOT_WRITABLE', '第一版只允许修改 summary（整图描述）和 negative（负面词）正文。')
+        }
+        const current = String(originals[edit.field] || '')
+        if (edit.expectedVersion !== collabFieldVersion(edit.field, current)) {
+          throw collabError(
+            'STALE_FIELD',
+            (edit.field === 'summary' ? '整图描述' : '负面提示词') +
+              '在读取后已被修改（版本已变化）。请重新读取该字段及版本，再决定是否改写。',
+          )
+        }
+        if (typeof edit.oldText !== 'string' || !edit.oldText.length) {
+          throw collabError('INVALID_EDITS', 'oldText 必须是非空原文片段。')
+        }
+        if (typeof edit.newText !== 'string' || edit.newText === edit.oldText) {
+          throw collabError('NO_CHANGE', 'newText 必须与 oldText 不同。')
+        }
+        let from = 0
+        let found = -1
+        let first = -1
+        let count = 0
+        while ((found = current.indexOf(edit.oldText, from)) >= 0) {
+          if (count === 0) first = found
+          count++
+          if (count > 1) break
+          from = found + 1
+        }
+        if (count === 0) {
+          throw collabError(
+            'TEXT_NOT_FOUND',
+            '在' + (edit.field === 'summary' ? '整图描述' : '负面提示词') + '中找不到 oldText 原文；请重新读取原文后再改。',
+          )
+        }
+        if (count > 1) {
+          throw collabError(
+            'TEXT_AMBIGUOUS',
+            'oldText 在' + (edit.field === 'summary' ? '整图描述' : '负面提示词') + '中出现多次，无法确定改哪一处；请在 oldText 中包含更多唯一上下文。',
+          )
+        }
+        grouped[edit.field].push({ ...edit, start: first, end: first + edit.oldText.length })
+      }
+      const next = { summary: String(originals.summary || ''), negative: String(originals.negative || '') }
+      const applied = []
+      for (const field of ['summary', 'negative']) {
+        const list = grouped[field]
+        if (!list.length) continue
+        list.sort((left, right) => left.start - right.start)
+        for (let index = 1; index < list.length; index++) {
+          if (list[index].start < list[index - 1].end) {
+            throw collabError('EDIT_OVERLAP', '同一次提交里的替换范围相互重叠；请把它们合并成一项，整批未写入。')
+          }
+        }
+        let value = next[field]
+        for (const item of [...list].reverse()) {
+          value = value.slice(0, item.start) + item.newText + value.slice(item.end)
+        }
+        next[field] = value
+        for (const item of list) applied.push({ field, start: item.start, oldText: item.oldText, newText: item.newText })
+      }
+      return { next, applied }
+    }
+
+    /**
+     * Apply one atomic batch of Agent box operations. Indices refer to the
+     * pre-change boxes; updates/removals are validated before anything changes.
+     * All geometry is canvas pixels, the same unit used by the workspace UI.
+     */
+    function collabApplyBoxOperations(boxes, size, plan) {
+      const original = Array.isArray(boxes) ? boxes : []
+      const additions = Array.isArray(plan && plan.add) ? plan.add : []
+      const updates = Array.isArray(plan && plan.update) ? plan.update : []
+      const removals = Array.isArray(plan && plan.remove) ? plan.remove : []
+      const canvasWidth = Math.round(Number(size.width))
+      const canvasHeight = Math.round(Number(size.height))
+      const normalizeKind = (value) => {
+        if (value !== 'object' && value !== 'character' && value !== 'text') {
+          throw collabError('INVALID_BOX', '画框 kind 只能是 object、character 或 text。')
+        }
+        return value
+      }
+      const normalizePalette = (value) => {
+        if (!Array.isArray(value)) throw collabError('INVALID_BOX', 'palette 必须是字符串数组（最多 5 项）。')
+        if (value.length > 5) throw collabError('INVALID_BOX', 'palette 最多 5 项。')
+        for (const item of value) if (typeof item !== 'string' || item.length > 100) throw collabError('INVALID_BOX', 'palette 的每项必须是最多 100 字符的字符串。')
+        return value.map((item) => item.trim()).filter(Boolean)
+      }
+      const normalize = (input, old) => {
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw collabError('INVALID_BOX', '每个画框定义必须是对象。')
+        const kind = normalizeKind(input.kind)
+        for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
+          if (!Number.isSafeInteger(input[key])) throw collabError('INVALID_BOX', key + ' 必须是整数（画布像素；rotation 为整数角度）。')
+        }
+        if (input.rotation < -360 || input.rotation > 360) throw collabError('INVALID_BOX', 'rotation 必须在 -360 到 360 度之间。')
+        if (input.x < 0 || input.y < 0 || input.width < 16 || input.height < 16) {
+          throw collabError('INVALID_BOX', '画框 x/y 不能为负，width/height 至少 16 像素。')
+        }
+        if (input.x + input.width > canvasWidth || input.y + input.height > canvasHeight) {
+          throw collabError('BOX_OUT_OF_BOUNDS', '画框超出当前画布 ' + canvasWidth + '×' + canvasHeight + '；不会静默裁剪坐标。')
+        }
+        if (typeof input.desc !== 'string' || typeof input.text !== 'string') throw collabError('INVALID_BOX', 'desc 和 text 必须是字符串。')
+        if (input.desc.length > 20000 || input.text.length > 20000) throw collabError('INVALID_BOX', '单个画框的 desc/text 不能超过 20000 字符。')
+        if (kind !== 'text' && input.text !== '') throw collabError('INVALID_BOX', 'object/character 画框请用 desc 描述内容，text 必须为空字符串。')
+        const palette = normalizePalette(input.palette)
+        const oldMeta = old && old.metadata && typeof old.metadata === 'object' ? old.metadata : {}
+        return {
+          ...(old || {}),
+          x: input.x,
+          y: input.y,
+          width: input.width,
+          height: input.height,
+          rotation: input.rotation,
+          metadata: {
+            ...oldMeta,
+            type: kind === 'text' ? 'text' : 'obj',
+            text: kind === 'text' ? input.text : '',
+            desc: input.desc,
+            palette,
+            character: kind === 'character',
+          },
+        }
+      }
+      const next = original.map((box) => ({ ...box, metadata: { ...(box.metadata || {}) } }))
+      const touched = new Set()
+      for (const update of updates) {
+        if (!Number.isInteger(update.index) || update.index < 0 || update.index >= original.length) {
+          throw collabError('INVALID_BOX_INDEX', 'update.index 超出当前画框范围；索引以本次 expectedRevision 的读取结果为准。')
+        }
+        if (touched.has(update.index)) throw collabError('INVALID_BOX', '同一画框在一次批量里只能更新一次。')
+        touched.add(update.index)
+        next[update.index] = normalize(update, original[update.index])
+      }
+      const removed = new Set()
+      for (const index of removals) {
+        if (!Number.isInteger(index) || index < 0 || index >= original.length) {
+          throw collabError('INVALID_BOX_INDEX', 'remove 索引超出当前画框范围；索引以本次 expectedRevision 的读取结果为准。')
+        }
+        if (removed.has(index)) throw collabError('INVALID_BOX', '同一画框不能重复删除。')
+        if (touched.has(index)) throw collabError('INVALID_BOX', '同一画框不能同时更新并删除。')
+        removed.add(index)
+      }
+      const kept = next.filter((_box, index) => !removed.has(index))
+      for (const addition of additions) kept.push(normalize(addition, null))
+      if (kept.length > 200) throw collabError('INVALID_BOX', '画框总数不能超过 200 个。')
+      if (JSON.stringify(kept) === JSON.stringify(original)) throw collabError('NO_CHANGE', '这份批量操作没有改变任何画框。')
+      return {
+        boxes: kept,
+        summary: {
+          beforeCount: original.length,
+          added: additions.length,
+          updated: updates.length,
+          removed: removals.length,
+          afterCount: kept.length,
+        },
+      }
+    }
+
+    /** Agent-facing, read-only projection of workspace boxes (index starts at 1). */
+    function collabBoxViews(boxes) {
+      return (Array.isArray(boxes) ? boxes : []).map((box, index) => {
+        const meta = (box && box.metadata) || {}
+        return {
+          index: index + 1,
+          kind: meta.type === 'text' ? 'text' : meta.character ? 'character' : 'object',
+          text: meta.type === 'text' ? String(meta.text || '') : String(meta.desc || ''),
+          desc: String(meta.desc || ''),
+          rotation: Number(box.rotation) || 0,
+          palette: Array.isArray(meta.palette) ? meta.palette.filter((item) => typeof item === 'string' && item).slice(0, 5) : [],
+          x: Number(box.x) || 0,
+          y: Number(box.y) || 0,
+          width: Number(box.width) || 0,
+          height: Number(box.height) || 0,
+        }
+      })
+    }
+
+    function collabValidateSettingsPatch(models, changes, options) {
+      if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw collabError('INVALID_SETTING', 'changes 必须是对象。')
+      const keys = Object.keys(changes)
+      const allowed = ['steps', 'cfg', 'sampler', 'scheduler', 'seedMode', 'seed', 'unet', 'clip', 'vae', 'loras']
+      if (!keys.length) throw collabError('INVALID_SETTING', '没有要调整的参数。')
+      for (const key of keys) {
+        if (!allowed.includes(key)) {
+          throw collabError('SETTING_NOT_WRITABLE', '只允许调整 steps、cfg、sampler、scheduler、seedMode、seed、unet、clip、vae、loras；接口设置不可写。')
+        }
+      }
+      const current = (models && models.sampling) || {}
+      const next = { ...current }
+      if ('steps' in changes) {
+        if (!Number.isInteger(changes.steps) || changes.steps < 1 || changes.steps > 100) {
+          throw collabError('INVALID_SETTING', 'steps 必须是 1–100 的整数。')
+        }
+        next.steps = changes.steps
+      }
+      if ('cfg' in changes) {
+        if (typeof changes.cfg !== 'number' || !Number.isFinite(changes.cfg) || changes.cfg < 0 || changes.cfg > 30) {
+          throw collabError('INVALID_SETTING', 'cfg 必须是 0–30 之间的数字。')
+        }
+        next.cfg = changes.cfg
+      }
+      if ('sampler' in changes) {
+        const value = typeof changes.sampler === 'string' ? changes.sampler.trim() : ''
+        const choices = Array.isArray(options && options.samplers) ? options.samplers : []
+        if (!value || !choices.includes(value)) {
+          throw collabError('INVALID_SETTING', 'sampler 不在 ComfyUI 当前可用的采样器列表里：' + String(changes.sampler))
+        }
+        next.sampler = value
+      }
+      if ('scheduler' in changes) {
+        const value = typeof changes.scheduler === 'string' ? changes.scheduler.trim() : ''
+        const choices = Array.isArray(options && options.schedulers) ? options.schedulers : []
+        if (!value || !choices.includes(value)) {
+          throw collabError('INVALID_SETTING', 'scheduler 不在 ComfyUI 当前可用的调度器列表里：' + String(changes.scheduler))
+        }
+        next.scheduler = value
+      }
+      if ('seedMode' in changes) {
+        if (changes.seedMode !== 'fixed' && changes.seedMode !== 'random') {
+          throw collabError('INVALID_SETTING', "seedMode 只能是 'fixed' 或 'random'。")
+        }
+        next.seedMode = changes.seedMode
+      }
+      const mode = 'seedMode' in changes ? changes.seedMode : current.seedMode
+      if ('seed' in changes) {
+        if (!Number.isSafeInteger(changes.seed) || changes.seed < 0) {
+          throw collabError('INVALID_SETTING', 'seed 必须是非负安全整数。')
+        }
+        if (mode !== 'fixed') {
+          throw collabError('SEED_RANDOM_MODE', '当前是随机种子模式，不能单独指定 seed；若确实要固定种子，请在同一批 changes 里同时传 seedMode:"fixed" 和 seed。')
+        }
+        next.seed = changes.seed
+      }
+      const nextModels = { ...(models || {}), sampling: next }
+      for (const key of ['unet', 'clip', 'vae']) {
+        if (!(key in changes)) continue
+        const value = typeof changes[key] === 'string' ? changes[key].trim() : ''
+        const choices = Array.isArray(options && options[key]) ? options[key] : []
+        if (!value || !choices.includes(value)) {
+          throw collabError('INVALID_MODEL', key + ' 不在 ComfyUI 当前可用模型列表里：' + String(changes[key]))
+        }
+        nextModels[key] = value
+      }
+      if ('loras' in changes) {
+        if (!Array.isArray(changes.loras)) throw collabError('INVALID_LORA', 'loras 必须是数组，每项为 { name, strength }。')
+        if (changes.loras.length > 4) throw collabError('INVALID_LORA', 'LoRA 最多 4 个。')
+        const choices = Array.isArray(options && options.lora) ? options.lora : []
+        nextModels.loras = changes.loras.map((item, index) => {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) {
+            throw collabError('INVALID_LORA', 'loras[' + index + '] 必须是 { name, strength } 对象。')
+          }
+          const name = typeof item.name === 'string' ? item.name.trim() : ''
+          if (!name || !choices.includes(name)) {
+            throw collabError('INVALID_LORA', 'loras[' + index + '].name 不在 ComfyUI 当前可用 LoRA 列表里：' + String(item.name))
+          }
+          const strength = item.strength
+          if (typeof strength !== 'number' || !Number.isFinite(strength) || strength < 0 || strength > 2) {
+            throw collabError('INVALID_LORA', 'loras[' + index + '].strength 必须是 0–2 之间的数字。')
+          }
+          return { name, strength }
+        })
+      }
+      if (JSON.stringify(nextModels) === JSON.stringify(models || {})) {
+        throw collabError('NO_CHANGE', '这些设置与当前值相同，没有变化可应用。')
+      }
+      return nextModels
+    }
+
+    function collabFindText(field, text, query, limit) {
+      const source = String(text || '')
+      const needle = String(query || '')
+      if (!needle) return []
+      const haystack = source.toLocaleLowerCase()
+      const lower = needle.toLocaleLowerCase()
+      const hits = []
+      let from = 0
+      while (hits.length < limit) {
+        const found = haystack.indexOf(lower, from)
+        if (found < 0) break
+        hits.push({
+          field,
+          start: found,
+          end: found + needle.length,
+          excerpt: source.slice(Math.max(0, found - 50), Math.min(source.length, found + needle.length + 70)),
+        })
+        from = found + Math.max(1, needle.length)
+      }
+      return hits
+    }
+
+    function getMossCollabInstanceId() {
+      try {
+        const key = 'dsh.comfy.moss.agent.instanceId'
+        let id = sessionStorage.getItem(key)
+        if (!id) {
+          id = 'moss-' + (crypto && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10))
+          sessionStorage.setItem(key, id)
+        }
+        return id
+      } catch {
+        return 'moss-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10)
+      }
+    }
+
+    /**
+     * Page-level collaboration runtime. DSH unmounts CanvasWorkspace when the
+     * user switches to a conversation; the authorization and polling loop must
+     * stay alive across that view change, but still reset on a full page reload.
+     */
+    const mossCollabRuntime = (() => {
+      const runtime = {
+        instanceId: getMossCollabInstanceId(),
+        loadGeneration: Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10),
+        // One workbench-level permission set, persisted in pluginPrefs. The
+        // protocol keeps a constant session tag only as a harmless envelope;
+        // authorization is never tied to any conversation.
+        sessionId: 'workbench-shared',
+        access: ['read', 'write'].includes(pluginPrefs.get().mossAgentAccess) ? pluginPrefs.get().mossAgentAccess : 'off',
+        allowGenerate: pluginPrefs.get().mossAgentAllowGenerate === true,
+        file: '',
+        connection: { state: 'off', message: '协作已关闭' },
+        notice: null,
+        flash: null,
+        undoStack: [],
+        outbox: new Map(),
+        seen: new Set(),
+        publisher: null,
+        executor: null,
+        latestRef: null,
+        authRef: null,
+        activeKey: '',
+        loopId: 0,
+        timer: null,
+        controller: null,
+        generations: new Map(),
+        generationRequests: new Map(),
+        generationOrder: [],
+        submissionSnapshots: new Map(),
+        jobSubscribed: false,
+      }
+      const publishConnection = (next) => {
+        if (
+          runtime.connection.state === next.state &&
+          runtime.connection.message === next.message
+        ) return
+        runtime.connection = next
+        runtime.publisher?.state?.(next)
+      }
+      runtime.setNotice = (next) => {
+        runtime.notice = next
+        runtime.publisher?.notice?.(next)
+      }
+      runtime.setFlash = (next) => {
+        runtime.flash = next
+        runtime.publisher?.flash?.(next)
+      }
+      runtime.setCanvasModels = (next) => {
+        if (runtime.latestRef && runtime.latestRef.current) runtime.latestRef.current.canvasModels = next
+        try { pluginPrefs.set('workspaceCanvasModels', next) } catch { /* in-memory state still updated */ }
+        runtime.publisher?.models?.(next)
+      }
+      runtime.generationSnapshot = (generation) => {
+        if (!generation) return null
+        const end = generation.completedAt || Date.now()
+        const start = generation.submittedAt || generation.createdAt
+        const progress = generation.progress && Number(generation.progress.max) > 0
+          ? Math.max(0, Math.min(100, Math.round((Number(generation.progress.value) / Number(generation.progress.max)) * 100)))
+          : generation.status === 'done' ? 100 : null
+        return { ...generation, elapsedMs: Math.max(0, end - start), percent: progress }
+      }
+      runtime.findGeneration = (generationId) => runtime.generations.get(generationId) || null
+      runtime.findGenerationByRequestId = (requestId) => {
+        const generationId = runtime.generationRequests.get(requestId)
+        return generationId ? runtime.generations.get(generationId) || null : null
+      }
+      runtime.activeGeneration = () => {
+        for (const generation of runtime.generations.values()) {
+          if (generation.status === 'submitting' || generation.status === 'queued' || generation.status === 'running') return generation
+        }
+        return null
+      }
+      runtime.ensureJobSubscription = () => {
+        if (runtime.jobSubscribed) return
+        runtime.jobSubscribed = true
+        jobStore.subscribe(() => runtime.onTrackedJob(jobStore.get()))
+      }
+      runtime.onTrackedJob = (job) => {
+        if (!job || !job.id) return
+        const generation = [...runtime.generations.values()].find((item) => item.promptId === job.id)
+        if (!generation || ['done', 'error', 'cancelled'].includes(generation.status)) return
+        const now = Date.now()
+        if (job.status === 'queued' || job.status === 'running') {
+          generation.status = job.status
+          generation.message = job.message || (job.status === 'queued' ? '排队中…' : '正在生成…')
+          generation.progress = job.progress || null
+          generation.updatedAt = now
+          return
+        }
+        if (job.status === 'done') {
+          generation.status = 'done'
+          generation.message = '生成完成'
+          // job.at is when jobStore.start() ran (submission time). The terminal
+          // observation callback is the completion time used for elapsedMs.
+          generation.completedAt = now
+          generation.updatedAt = now
+          generation.progress = null
+          generation.imageUrl = job.imageUrl || ''
+          generation.filename = job.filename || ''
+          const latest = runtime.latestRef && runtime.latestRef.current
+          if (latest && generation.sessionId === runtime.sessionId && generation.workflowFile === (runtime.file || '')) {
+            latest.referenceUrl = generation.imageUrl
+            latest.referenceSource = 'generated'
+            latest.referenceJobId = generation.promptId
+            latest.referenceGeneratedAt = now
+            latest.revision = collabWorkspaceRevision(latest)
+            try { runtime.draftWriter && runtime.draftWriter(latest) } catch { /* storage may be unavailable */ }
+            runtime.publisher?.generationStage?.({
+              imageUrl: generation.imageUrl,
+              promptId: generation.promptId,
+              generatedAt: now,
+            })
+          } else {
+            generation.stageUpdated = false
+            generation.note = '任务已完成，但期间工作台会话/工作流已变化或已关闭，因此没有把旧任务的图覆盖到当前舞台。'
+          }
+          return
+        }
+        if (job.status === 'error') {
+          generation.status = 'error'
+          generation.message = job.message || '生成失败'
+          generation.completedAt = now
+          generation.updatedAt = now
+          generation.progress = null
+        }
+      }
+      runtime.startGeneration = async (requestId, snapshot, mode = 'revision') => {
+        const existing = runtime.findGenerationByRequestId(requestId)
+        if (existing) return { ok: true, generation: runtime.generationSnapshot(existing), idempotentReplay: true }
+        const active = runtime.activeGeneration()
+        if (active) {
+          throw collabError('GENERATION_BUSY', '当前工作台已有 Agent 发起的生成任务 ' + active.id + '（' + active.status + '）。请先用 generation_status 查看，必要时等待或取消；不要重复提交。')
+        }
+        const tracked = jobStore.get()
+        if (tracked && (tracked.status === 'queued' || tracked.status === 'running')) {
+          throw collabError('GENERATION_BUSY', '工作台已有正在排队/运行的生成任务（promptId ' + String(tracked.id || '') + '）。请等它完成后再发起，避免并行占满显存。')
+        }
+        const stored = snapshot.canvasModels || {}
+        const originalSampling = stored.sampling || {}
+        let sampling = Object.assign({}, originalSampling)
+        const requestedSeed = sampling.seed
+        if (sampling.seedMode === 'random') {
+          sampling = Object.assign({}, sampling, { seed: Math.floor(Math.random() * 1e15) })
+          const nextModels = Object.assign({}, stored, { sampling })
+          snapshot.canvasModels = nextModels
+          runtime.setCanvasModels(nextModels)
+        }
+        const resolvedSeed = sampling.seed
+        const now = Date.now()
+        const generation = {
+          id: 'gen-' + now.toString(36) + '-' + Math.random().toString(36).slice(2, 9),
+          requestId,
+          mode,
+          status: 'submitting',
+          createdAt: now,
+          submittedAt: null,
+          completedAt: null,
+          updatedAt: now,
+          promptId: '',
+          message: '正在提交到 ComfyUI…',
+          progress: null,
+          seedMode: sampling.seedMode === 'random' ? 'random' : 'fixed',
+          requestedSeed,
+          resolvedSeed,
+          reproducible: sampling.seedMode !== 'random',
+          sessionId: runtime.sessionId,
+          workflowFile: runtime.file || '',
+          instanceId: runtime.instanceId,
+          expectedRevision: snapshot.revision,
+          width: snapshot.size.width,
+          height: snapshot.size.height,
+          sampling: { steps: sampling.steps, cfg: sampling.cfg, sampler: sampling.sampler, scheduler: sampling.scheduler },
+          imageUrl: '',
+          filename: '',
+        }
+        runtime.generations.set(generation.id, generation)
+        runtime.generationRequests.set(requestId, generation.id)
+        runtime.generationOrder.push(generation.id)
+          while (runtime.generationOrder.length > 20) {
+          const old = runtime.generationOrder.shift()
+          const oldGen = runtime.generations.get(old)
+          if (oldGen && ['done', 'error', 'cancelled'].includes(oldGen.status)) {
+            runtime.generations.delete(old)
+            runtime.submissionSnapshots.delete(old)
+            if (runtime.generationRequests.get(oldGen.requestId) === old) runtime.generationRequests.delete(oldGen.requestId)
+          }
+        }
+        // The browser is authoritative for job progress too; subscribe once at
+        // generation time because jobStore is initialized later in this module.
+        runtime.ensureJobSubscription()
+        const plainPrompt = String(snapshot.summary || '').trim()
+        const layout = snapshot.boxes.length > 0 ? buildMossLayout(snapshot.summary, snapshot.size.width, snapshot.size.height, snapshot.boxes) : null
+        const requestBody = {
+          layout,
+          plainPrompt: snapshot.boxes.length === 0 ? plainPrompt : '',
+          models: Object.assign({}, stored, { sampling }),
+          width: snapshot.size.width,
+          height: snapshot.size.height,
+          negative: snapshot.negative,
+        }
+        // Keep the exact captured input private in memory; status only exposes
+        // a small immutable descriptor/hash, not the full prompt again.
+        runtime.submissionSnapshots.set(generation.id, snapshot)
+        generation.submission = {
+          mode,
+          revision: snapshot.revision,
+          capturedAt: now,
+          inputHash: collabHash(JSON.stringify(requestBody)),
+          width: snapshot.size.width,
+          height: snapshot.size.height,
+          boxCount: snapshot.boxes.length,
+          promptChars: String(snapshot.summary || '').length,
+          negativeChars: String(snapshot.negative || '').length,
+        }
+        try {
+          const res = await fetch('/plugin/comfy-canvas/generate', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(requestBody),
+          })
+          const data = await res.json().catch(() => null)
+          if (!res.ok || !data || !data.ok) {
+            generation.status = 'error'
+            generation.code = (data && data.code) || 'SUBMIT_FAILED'
+            generation.message = (data && data.code === 'missing-models' ? '缺少模型：' + (data.missing || []).map((entry) => entry.file).join('、') : (data && data.error) || '生成请求被拒绝（HTTP ' + res.status + '）')
+            generation.completedAt = Date.now()
+            throw collabError(generation.code, generation.message)
+          }
+          if (!data.promptId) throw new Error('ComfyUI 没有返回 promptId')
+          generation.promptId = String(data.promptId)
+          generation.submittedAt = Date.now()
+          generation.updatedAt = generation.submittedAt
+          generation.status = 'queued'
+          generation.message = '已提交，等待生成…'
+          snapshot.revision = collabWorkspaceRevision(snapshot)
+          jobStore.start(generation.promptId, 'canvas')
+          runtime.onTrackedJob(jobStore.get())
+          return { ok: true, generation: runtime.generationSnapshot(generation) }
+        } catch (error) {
+          if (generation.status !== 'error') {
+            generation.status = 'error'
+            generation.code = 'SUBMIT_FAILED'
+            generation.message = '提交失败：' + describeError(error)
+            generation.completedAt = Date.now()
+          }
+          throw collabError(generation.code || 'SUBMIT_FAILED', generation.message)
+        }
+      }
+      runtime.cancelGeneration = async (generationId) => {
+        const generation = runtime.generations.get(generationId)
+        if (!generation) throw collabError('GENERATION_NOT_FOUND', '找不到这个 generationId；它可能属于更早的页面加载或已被清理。请重新读取状态，无法确认时不要重复提交。')
+        if (['done', 'error', 'cancelled'].includes(generation.status)) {
+          return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: false, alreadyTerminal: true }
+        }
+        if (!generation.promptId) {
+          generation.status = 'cancelled'
+          generation.completedAt = Date.now()
+          generation.message = '提交尚未完成时已取消等待'
+          return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: true, alreadyTerminal: false }
+        }
+        try {
+          const res = await fetch('/plugin/comfy-status/cancel', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ promptId: generation.promptId }),
+          })
+          const data = await res.json().catch(() => null)
+          if (!res.ok || !data || !data.ok) throw new Error((data && data.error) || 'HTTP ' + res.status)
+          const removed = Array.isArray(data.removed) ? data.removed : []
+          if (removed.length === 0) {
+            const current = jobStore.get()
+            if (current && current.id === generation.promptId && ['done', 'error'].includes(current.status)) {
+              runtime.onTrackedJob(current)
+              return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: false, alreadyTerminal: true, note: '任务已结束，未执行中断。' }
+            }
+            return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: false, alreadyTerminal: false, note: 'ComfyUI 队列里已找不到这个任务，可能刚好结束；请继续查询状态核对。' }
+          }
+          generation.status = 'cancelled'
+          generation.cancelledBy = 'agent'
+          generation.message = '已由 Agent 请求取消'
+          generation.completedAt = Date.now()
+          generation.updatedAt = generation.completedAt
+          jobStore.fail('已取消')
+          return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: true, alreadyTerminal: false, removed }
+        } catch (error) {
+          throw collabError('CANCEL_FAILED', '取消失败：' + describeError(error))
+        }
+      }
+      runtime.stop = () => {
+        runtime.loopId++
+        if (runtime.timer) clearTimeout(runtime.timer)
+        runtime.timer = null
+        if (runtime.controller) {
+          try { runtime.controller.abort() } catch { /* already aborted */ }
+        }
+        runtime.controller = null
+      }
+      runtime.unregister = () => {
+        try {
+          fetch('/plugin/comfy-canvas/agent-unregister', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ instanceId: runtime.instanceId }),
+            keepalive: true,
+          }).catch(() => {})
+        } catch {
+          // Best effort; the host also expires stale bindings.
+        }
+      }
+      runtime.start = () => {
+        runtime.stop()
+        const loop = runtime.loopId
+        const instanceId = runtime.instanceId
+        const loadGeneration = runtime.loadGeneration
+        const schedule = (delay) => {
+          if (loop !== runtime.loopId) return
+          runtime.timer = setTimeout(() => runtime.tick(loop), delay)
+        }
+        runtime.schedule = schedule
+        publishConnection({ state: 'connecting', message: '正在连接工作台…' })
+        schedule(20)
+      }
+      runtime.tick = async (loop) => {
+        if (loop !== runtime.loopId) return
+        const sessionId = runtime.sessionId
+        const access = runtime.access
+        const file = runtime.file
+        if (!sessionId || access === 'off') return
+        runtime.controller = new AbortController()
+        try {
+          const res = await fetch('/plugin/comfy-canvas/agent-poll', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              instanceId: runtime.instanceId,
+              sessionId,
+              workflowFile: file || '',
+              loadGeneration: runtime.loadGeneration,
+              canRead: access === 'read' || access === 'write',
+              canWrite: access === 'write',
+              canGenerate: access === 'write' && runtime.allowGenerate === true,
+              completed: [...runtime.outbox.values()],
+            }),
+            signal: runtime.controller.signal,
+          })
+          const data = await res.json().catch(() => null)
+          if (loop !== runtime.loopId) return
+          if (!res.ok || !data || !data.ok) {
+            publishConnection({ state: 'blocked', message: (data && data.error) || '协作通道不可用（HTTP ' + res.status + '）' })
+            if (data && data.code === 'ANOTHER_WORKBENCH') runtime.schedule(1200)
+            return
+          }
+          for (const id of data.ackIds || []) runtime.outbox.delete(id)
+          let ran = 0
+          for (const command of data.commands || []) {
+            if (runtime.outbox.has(command.id) || runtime.seen.has(command.id)) continue
+            runtime.seen.add(command.id)
+            let result = null
+            try {
+              result = await runtime.executor(command)
+            } catch (error) {
+              result = { ok: false, error: { code: 'BROWSER_ERROR', message: String((error && error.message) || error) } }
+            }
+            if (result && result.ok && runtime.latestRef && runtime.latestRef.current) {
+              // CanvasTab can stay open while the workbench view is unmounted;
+              // publish successful Agent writes even without a workbench render.
+              mossMirrorStore.publish(runtime.latestRef.current)
+            }
+            runtime.outbox.set(command.id, { id: command.id, ...result })
+            ran++
+          }
+          publishConnection({
+            state: 'connected',
+            message: '已连接 · 工作台' + (access === 'write' ? (runtime.allowGenerate ? '可读写 · 可生图' : '可读写') : '只读') + ' · ' + (file || '未选择工作流'),
+          })
+          runtime.schedule(ran ? 25 : 350)
+        } catch (error) {
+          if (loop !== runtime.loopId || (error && error.name === 'AbortError')) return
+          publishConnection({ state: 'reconnecting', message: '与宿主连接中断，正在重试…' })
+          runtime.schedule(1200)
+        }
+      }
+      runtime.configure = () => {
+        const access = runtime.access
+        const sessionId = runtime.sessionId
+        const file = runtime.file
+        if (access === 'off') {
+          if (runtime.activeKey) {
+            runtime.stop()
+            runtime.unregister()
+            runtime.activeKey = ''
+          }
+          runtime.outbox.clear()
+          runtime.seen.clear()
+          publishConnection({ state: 'off', message: '协作已关闭' })
+          return
+        }
+        const key = [access, file || '', access === 'write' && runtime.allowGenerate ? '1' : '0'].join('\u0000')
+        if (key === runtime.activeKey) return
+        // Permission/session/file changes invalidate earlier bindings. Unmounting
+        // the workbench to view the conversation does NOT call configure, so the
+        // loop and authorization remain alive in that direction.
+        if (runtime.activeKey) {
+          runtime.stop()
+          runtime.unregister()
+          runtime.outbox.clear()
+          runtime.seen.clear()
+        }
+        runtime.activeKey = key
+        runtime.start()
+      }
+      return runtime
+    })()
+
+    /**
+     * Read-only board projection for CanvasTab's mirror mode. The workbench
+     * remains the sole owner of the draft; mirror subscribers never write back.
+     */
+    const mossMirrorStore = (() => {
+      let snapshot = null
+      let signature = ''
+      const listeners = new Set()
+      function publish(source) {
+        if (!source || !source.file) return
+        const next = {
+          file: String(source.file || ''),
+          size: source.size
+            ? { width: Number(source.size.width) || 0, height: Number(source.size.height) || 0 }
+            : { width: 0, height: 0 },
+          boxes: Array.isArray(source.boxes) ? source.boxes : [],
+          guides: Array.isArray(source.guides) ? source.guides : [],
+          summary: String(source.summary || ''),
+          negative: String(source.negative || ''),
+          ratio: String(source.ratio || ''),
+          megapixels: Number(source.megapixels) || 1,
+          multiple: Number(source.multiple) || 16,
+          referenceUrl: String(source.referenceUrl || ''),
+          referenceOpacity:
+            typeof source.referenceOpacity === 'number' ? source.referenceOpacity : 55,
+          revision: String(source.revision || ''),
+          updatedAt: Date.now(),
+        }
+        const nextSignature = JSON.stringify(next, function (key, value) {
+          return key === 'updatedAt' ? undefined : value
+        })
+        if (nextSignature === signature) return
+        signature = nextSignature
+        snapshot = next
+        for (const listener of [...listeners]) {
+          try { listener(next) } catch { /* one stale view must not stop other mirrors */ }
+        }
+      }
+      return {
+        publish,
+        get: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+      }
+    })()
+
+    const POLISH_MODE_LABELS = {
+      single: '选中框',
+      summary: '仅整图',
+      board: '整个画板',
+      all: '画板 + 整图',
+      image: '看图写词',
+      review: '舞台图自查',
+    }
+
+    function readFileAsDataUrl(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader()
+        reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '')
+        reader.onerror = () => reject(new Error('读取图片失败'))
+        reader.readAsDataURL(file)
+      })
+    }
+
+    /** Keep small supported images as-is; downscale/re-encode anything oversized or exotic. */
+    async function prepareVisionImage(file) {
+      if (!file || !(String(file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name || ''))) {
+        throw new Error('请选择图片文件')
+      }
+      if (file.size > 50 * 1024 * 1024) throw new Error('图片超过 50MB，请先压缩或裁切后再上传')
+      const original = await readFileAsDataUrl(file)
+      if (!original) throw new Error('读取图片失败')
+      const originalMime = /^data:([^;]+);base64,/i.exec(original)
+      const mime = originalMime ? originalMime[1].toLowerCase() : String(file.type || '').toLowerCase()
+      const accepted = ['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+      if (accepted.includes(mime) && original.length <= 9 * 1024 * 1024) {
+        return { dataUrl: original, mime, name: file.name || 'reference-image' }
+      }
+      const image = await new Promise((resolve, reject) => {
+        const element = new Image()
+        element.onload = () => resolve(element)
+        element.onerror = () => reject(new Error('图片无法解码'))
+        element.src = original
+      })
+      const maxSide = 2048
+      const width = image.naturalWidth || 1
+      const height = image.naturalHeight || 1
+      const scale = Math.min(1, maxSide / Math.max(width, height))
+      const canvas = document.createElement('canvas')
+      canvas.width = Math.max(1, Math.round(width * scale))
+      canvas.height = Math.max(1, Math.round(height * scale))
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('浏览器无法创建图片画布')
+      context.fillStyle = '#ffffff'
+      context.fillRect(0, 0, canvas.width, canvas.height)
+      context.drawImage(image, 0, 0, canvas.width, canvas.height)
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.9)
+      if (dataUrl.length > 10 * 1024 * 1024) throw new Error('图片压缩后仍超过 10MB，请先裁小再上传')
+      const baseName = String(file.name || 'reference').replace(/\.[^.]+$/u, '') || 'reference'
+      return { dataUrl, mime: 'image/jpeg', name: baseName + '.jpg' }
+    }
+
+    /** Read the generated result currently on stage without screenshotting any UI. */
+    async function prepareStageVisionImage(url) {
+      if (!url) throw new Error('舞台上还没有生成图：先快速生成，或在参考里选一张图')
+      let blob = null
+      try {
+        const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' })
+        if (!res.ok) throw new Error('HTTP ' + res.status)
+        blob = await res.blob()
+      } catch (error) {
+        throw new Error('读取舞台图失败：' + String((error && error.message) || error) + '；请确认图片仍可访问')
+      }
+      if (!blob || !blob.size) throw new Error('舞台图内容为空')
+      let mime = String(blob.type || '').split(';')[0].trim().toLowerCase()
+      let baseName = 'stage-result'
+      try {
+        const parsed = new URL(url, window.location.href)
+        const fromQuery = parsed.searchParams.get('filename')
+        const fromPath = decodeURIComponent(parsed.pathname.split('/').pop() || '')
+        baseName = fromQuery || fromPath || baseName
+      } catch {
+        // Keep the stable fallback file name.
+      }
+      baseName = String(baseName).replace(/[\\/:*?"<>|]+/g, '_').slice(-100) || 'stage-result'
+      if (!mime.startsWith('image/')) {
+        // Proxy endpoints sometimes send octet-stream; recover the real type
+        // from magic bytes before handing the file to the vision prep helper.
+        try {
+          const head = new Uint8Array(await blob.slice(0, 12).arrayBuffer())
+          if (head[0] === 0x89 && head[1] === 0x50 && head[2] === 0x4e && head[3] === 0x47) mime = 'image/png'
+          else if (head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff) mime = 'image/jpeg'
+          else if (head[0] === 0x47 && head[1] === 0x49 && head[2] === 0x46) mime = 'image/gif'
+          else if (
+            head[0] === 0x52 &&
+            head[1] === 0x49 &&
+            head[2] === 0x46 &&
+            head[3] === 0x46 &&
+            head[8] === 0x57 &&
+            head[9] === 0x45 &&
+            head[10] === 0x42 &&
+            head[11] === 0x50
+          ) mime = 'image/webp'
+        } catch {
+          // Fall through to the explicit unsupported-format error.
+        }
+      }
+      if (!mime.startsWith('image/')) throw new Error('舞台图片不是可识别的图片格式')
+      let file = null
+      try {
+        file = new File([blob], baseName, { type: mime })
+      } catch {
+        blob.name = baseName
+        file = blob
+      }
+      return prepareVisionImage(file)
+    }
+
+    /**
+     * Crop the selected frame's region from the already-prepared stage overview.
+     * Coordinates use the board's logical pixel space, not the displayed zoom.
+     */
+    async function cropStageVisionImage(prepared, box, canvasSize) {
+      if (!prepared || !box || !canvasSize || !prepared.dataUrl) return null
+      const image = await new Promise((resolve, reject) => {
+        const element = new Image()
+        element.onload = () => resolve(element)
+        element.onerror = () => reject(new Error('舞台图无法解码'))
+        element.src = prepared.dataUrl
+      })
+      const naturalWidth = image.naturalWidth || 1
+      const naturalHeight = image.naturalHeight || 1
+      const scaleX = naturalWidth / Math.max(1, Number(canvasSize.width) || 1)
+      const scaleY = naturalHeight / Math.max(1, Number(canvasSize.height) || 1)
+      const padX = Math.max(4, (Number(box.width) || 0) * 0.06)
+      const padY = Math.max(4, (Number(box.height) || 0) * 0.06)
+      const left = clamp(Math.floor(((Number(box.x) || 0) - padX) * scaleX), 0, naturalWidth - 1)
+      const top = clamp(Math.floor(((Number(box.y) || 0) - padY) * scaleY), 0, naturalHeight - 1)
+      const right = clamp(Math.ceil(((Number(box.x) || 0) + (Number(box.width) || 0) + padX) * scaleX), left + 1, naturalWidth)
+      const bottom = clamp(Math.ceil(((Number(box.y) || 0) + (Number(box.height) || 0) + padY) * scaleY), top + 1, naturalHeight)
+      const sourceWidth = right - left
+      const sourceHeight = bottom - top
+      // A crop larger than most of the stage adds no detail beyond the overview.
+      if (sourceWidth >= naturalWidth * 0.92 && sourceHeight >= naturalHeight * 0.92) return null
+      const scale = Math.min(1, 1600 / Math.max(sourceWidth, sourceHeight))
+      const width = Math.max(1, Math.round(sourceWidth * scale))
+      const height = Math.max(1, Math.round(sourceHeight * scale))
+      const canvas = document.createElement('canvas')
+      canvas.width = width
+      canvas.height = height
+      const context = canvas.getContext('2d')
+      if (!context) return null
+      context.fillStyle = '#ffffff'
+      context.fillRect(0, 0, width, height)
+      context.drawImage(image, left, top, sourceWidth, sourceHeight, 0, 0, width, height)
+      const dataUrl = canvas.toDataURL('image/jpeg', 0.92)
+      if (dataUrl.length > 10 * 1024 * 1024) return null
+      return { dataUrl, mime: 'image/jpeg', name: 'stage-detail.jpg' }
+    }
+
     function parseRouteKey(value) {
       const raw = String(value || '')
       const index = raw.indexOf('\u0000')
@@ -3143,7 +4249,7 @@ window.__ModuleLoader__.load({
       top: 8,
       left: 8,
       zIndex: 6,
-      width: 214,
+      width: 176,
       maxWidth: 'calc(100% - 16px)',
       maxHeight: 'calc(100% - 16px)',
       overflowY: 'auto',
@@ -4046,6 +5152,83 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /** Parse the stage-review reply into findings plus optional text changes. */
+    function parseReviewJsonText(text) {
+      let raw = String(text || '').trim()
+      const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw)
+      if (fence) raw = fence[1].trim()
+      let parsed = null
+      try {
+        parsed = JSON.parse(raw)
+      } catch {
+        // Some providers still wrap JSON in a sentence despite the contract.
+        const first = raw.indexOf('{')
+        const last = raw.lastIndexOf('}')
+        if (first >= 0 && last > first) {
+          try {
+            parsed = JSON.parse(raw.slice(first, last + 1))
+          } catch {
+            parsed = null
+          }
+        }
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+      const own = (key) => Object.prototype.hasOwnProperty.call(parsed, key)
+      if (!own('findings') && !own('items') && !own('summary')) return null
+      const rawFindings = Array.isArray(parsed.findings)
+        ? parsed.findings
+        : typeof parsed.findings === 'string'
+          ? [parsed.findings]
+          : []
+      const findings = rawFindings
+        .map((line) => (typeof line === 'string' ? line.trim() : ''))
+        .filter(Boolean)
+        .slice(0, 8)
+      const byId = new Map()
+      if (Array.isArray(parsed.items)) {
+        for (const item of parsed.items) {
+          if (!item || item.id === undefined || item.id === null) continue
+          const id = String(item.id).trim()
+          const revised = typeof item.text === 'string' ? item.text.trim() : ''
+          if (id) byId.set(id, revised)
+        }
+      }
+      return {
+        findings,
+        items: [...byId].filter(([, revised]) => Boolean(revised)).map(([id, revised]) => ({ id, text: revised })),
+        summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+      }
+    }
+
+    /** Keep only in-scope, actually changed proposals from a review reply. */
+    function reconcileReviewSuggestions(parsed, scope, targets, baseline) {
+      const allowedIds = new Set((targets || []).map((target) => String(target.id)))
+      const beforeItems = new Map(
+        (Array.isArray(baseline && baseline.items) ? baseline.items : []).map((item) => [
+          String(item.id),
+          String(item.text || ''),
+        ]),
+      )
+      let items = []
+      if (scope === 'single' || scope === 'board' || scope === 'all') {
+        items = (parsed && Array.isArray(parsed.items) ? parsed.items : [])
+          .filter((item) => allowedIds.has(item.id) && beforeItems.has(item.id))
+          .filter((item) => item.text !== beforeItems.get(item.id))
+          .map((item) => ({ id: item.id, text: item.text }))
+      }
+      const beforeSummary = String((baseline && baseline.summary) || '')
+      const summary =
+        (scope === 'summary' || scope === 'all') && parsed && parsed.summary && parsed.summary !== beforeSummary
+          ? parsed.summary
+          : ''
+      return {
+        findings: parsed && Array.isArray(parsed.findings) ? parsed.findings : [],
+        items,
+        summary,
+        changes: items.length + (summary ? 1 : 0),
+      }
+    }
+
     /**
      * Pull the polished copy out of a free-form reply: prefer the JSON contract,
      * otherwise strip titles, prefaces, English alternates and trailing offers.
@@ -4102,6 +5285,7 @@ window.__ModuleLoader__.load({
         history: [],
         skillLength: null,
         ranAs: null,
+        operation: null,
       }
       const listeners = new Set()
       const notify = () => {
@@ -4114,13 +5298,66 @@ window.__ModuleLoader__.load({
       let controller = null
 
       const start = async (options) => {
-        const { mode, instruction, targets, summary, history, effort, provider, model, key } = options
-        const text = String(instruction || '').trim()
-        if (!text) {
-          set({ message: '先写润色要求' })
+        const requestedMode = options && options.mode
+        const mode =
+          requestedMode === 'image' ||
+          requestedMode === 'review' ||
+          requestedMode === 'summary' ||
+          requestedMode === 'board' ||
+          requestedMode === 'all'
+            ? requestedMode
+            : 'single'
+        const instruction = String((options && options.instruction) || '').trim()
+        const targets = options && Array.isArray(options.targets) ? options.targets : []
+        const summary = options && typeof options.summary === 'string' ? options.summary : ''
+        const history = options && Array.isArray(options.history) ? options.history : []
+        const effort = options && options.effort
+        const provider = options && options.provider
+        const model = options && options.model
+        const key = options && options.key
+        const image = options && options.image && typeof options.image.dataUrl === 'string' ? options.image : null
+        const imageCrop =
+          options && options.imageCrop && typeof options.imageCrop.dataUrl === 'string' ? options.imageCrop : null
+        const imageTarget = options && options.imageTarget === 'single' ? 'single' : 'summary'
+        const reviewScope = ['single', 'summary', 'board', 'all'].includes(options && options.reviewScope)
+          ? options.reviewScope
+          : 'single'
+        const reviewBaseline = options && options.reviewBaseline && typeof options.reviewBaseline === 'object'
+          ? options.reviewBaseline
+          : {
+              scope: reviewScope,
+              summary,
+              items: targets.map((target) => ({ id: String(target.id), text: String(target.text || '') })),
+            }
+        if (mode !== 'image' && mode !== 'review' && !instruction) {
+          set({ message: mode === 'summary' ? '写一句润色要求' : '先写润色要求' })
           return
         }
-        if (!Array.isArray(targets) || targets.length === 0) {
+        if (mode === 'image') {
+          if (!image) {
+            set({ message: '先上传参考图' })
+            return
+          }
+          if (imageTarget === 'single' && targets.length === 0) {
+            set({ message: '先选中一个要写入的画框' })
+            return
+          }
+        } else if (mode === 'review') {
+          if (!image) {
+            set({ message: '舞台上还没有可检查的生成图' })
+            return
+          }
+          if (reviewScope === 'single' && targets.length === 0) {
+            set({ message: '先选中一个要检查的画框' })
+            return
+          }
+          if ((reviewScope === 'board' || reviewScope === 'all') && targets.length === 0) {
+            set({ message: '画布上还没有可检查的画框' })
+            return
+          }
+        } else if (mode === 'summary') {
+          // Whole-image polish is valid with zero boxes and with an empty summary.
+        } else if (targets.length === 0) {
           set({ message: mode === 'single' ? '先选中一个框' : '画布上还没有框' })
           return
         }
@@ -4133,23 +5370,62 @@ window.__ModuleLoader__.load({
           }
           controller = null
         }
-        set({ status: 'running', stream: '', result: null, message: '润色中…', usage: null, ranAs: null })
+        const activity =
+          mode === 'image'
+            ? '看图写词中…'
+            : mode === 'review'
+              ? '模型正在检查舞台图…'
+              : mode === 'summary'
+                ? '润色整图中…'
+                : '润色中…'
+        const operation = mode === 'image' ? '看图写词' : mode === 'review' ? '舞台图检查' : '润色'
+        set({
+          status: 'running',
+          stream: '',
+          result: null,
+          message: activity,
+          usage: null,
+          ranAs: null,
+          operation: mode,
+        })
         const abort = new AbortController()
         controller = abort
+        // Different modes have different output contracts. Only feed the model
+        // history from this same mode so an old board JSON reply cannot pollute
+        // a whole-image refinement (or vice versa).
+        const scopedHistory =
+          mode === 'image' || mode === 'review' ? [] : history.filter((turn) => turn && turn.mode === mode)
         try {
+          const requestBody = {
+            mode,
+            instruction,
+            summary,
+            targets: mode === 'summary' ? [] : targets,
+            history: scopedHistory,
+            effort: effort || undefined,
+            provider: provider || undefined,
+            model: model || undefined,
+          }
+          if (mode === 'image') {
+            requestBody.image = image.dataUrl
+            requestBody.imageName = image.name || ''
+            requestBody.imageTarget = imageTarget
+          } else if (mode === 'review') {
+            requestBody.image = image.dataUrl
+            requestBody.imageName = image.name || ''
+            requestBody.reviewScope = reviewScope
+            if (imageCrop) {
+              requestBody.imageCrop = imageCrop.dataUrl
+              requestBody.imageCropName = imageCrop.name || ''
+            }
+            requestBody.fixedPositive = String((options && options.fixedPositive) || '')
+            requestBody.fixedNegative = String((options && options.fixedNegative) || '')
+            requestBody.negative = String((options && options.negative) || '')
+          }
           const res = await fetch('/plugin/comfy-canvas/polish', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({
-              mode,
-              instruction: text,
-              summary,
-              targets,
-              history,
-              effort: effort || undefined,
-              provider: provider || undefined,
-              model: model || undefined,
-            }),
+            body: JSON.stringify(requestBody),
             signal: abort.signal,
           })
           if (!res.ok || !res.body) {
@@ -4203,7 +5479,55 @@ window.__ModuleLoader__.load({
           if (!finalText) throw new Error('模型没有返回内容')
           let result = null
           let message = '润色完成'
-          if (mode === 'all') {
+          if (mode === 'review') {
+            const parsed = parseReviewJsonText(finalText)
+            if (parsed) {
+              const reconciled = reconcileReviewSuggestions(parsed, reviewScope, targets, reviewBaseline)
+              result = {
+                review: true,
+                scope: reviewScope,
+                findings: reconciled.findings,
+                items: reconciled.items,
+                summary: reconciled.summary,
+                baseline: {
+                  referenceUrl: String(reviewBaseline.referenceUrl || ''),
+                  summary: String(reviewBaseline.summary || ''),
+                  items: (Array.isArray(reviewBaseline.items) ? reviewBaseline.items : []).map((item) => ({
+                    id: String(item.id),
+                    text: String(item.text || ''),
+                  })),
+                },
+              }
+              message = reconciled.changes
+                ? '检查完成：建议改写 ' + reconciled.changes + ' 处，确认后写入'
+                : '检查完成：没有建议改写的文案'
+            } else {
+              result = { review: true, invalid: true, text: finalText }
+              message = '模型没有按自查格式返回：未生成可写入的修改，请重试'
+            }
+          } else if (mode === 'image') {
+            const targetLabel = imageTarget === 'single' ? '当前画框' : '整图描述'
+            result = {
+              text: extractPolishText(finalText),
+              target: imageTarget,
+              targetId: imageTarget === 'single' && targets[0] ? String(targets[0].id || '') : '',
+            }
+            message = '看图写词完成：' + targetLabel
+          } else if (mode === 'summary') {
+            let polishedSummary = ''
+            let raw = finalText
+            const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(raw)
+            if (fence) raw = fence[1].trim()
+            try {
+              const parsed = JSON.parse(raw)
+              if (typeof parsed === 'string') polishedSummary = parsed.trim()
+              else if (parsed && typeof parsed.summary === 'string') polishedSummary = parsed.summary.trim()
+            } catch {
+              // A plain-text reply is still useful: fall back to the tolerant extractor.
+            }
+            result = { summary: polishedSummary || extractPolishText(finalText) }
+            message = '润色完成：整图描述'
+          } else if (mode === 'all') {
             const parsed = parsePolishBoardJson(finalText)
             if (parsed && parsed.items.length > 0) {
               result = { items: parsed.items, summary: parsed.summary }
@@ -4225,10 +5549,20 @@ window.__ModuleLoader__.load({
           } else {
             result = { text: extractPolishText(finalText) }
           }
+          const userLog =
+            mode === 'image'
+              ? '[参考图：' + (image.name || '图片') + '] ' + (instruction || '（按图写提示词）')
+              : mode === 'review'
+                ? '[舞台图自查：' + (image.name || '舞台图') + '] ' +
+                  (instruction || '检查并给出改写建议') +
+                  '（' +
+                  reviewScope +
+                  '）'
+                : instruction
           const nextHistory = [
-            ...(Array.isArray(history) ? history : []),
-            { role: 'user', text },
-            { role: 'assistant', text: finalText, tokens: usage },
+            ...history,
+            { role: 'user', text: userLog, mode },
+            { role: 'assistant', text: finalText, tokens: usage, mode },
           ]
           if (key) {
             try {
@@ -4250,7 +5584,11 @@ window.__ModuleLoader__.load({
           if (abort.signal.aborted) {
             set({ status: 'idle', stream: '', message: '已取消' })
           } else {
-            set({ status: 'error', stream: '', message: '润色失败：' + String((error && error.message) || error) })
+            set({
+              status: 'error',
+              stream: '',
+              message: operation + '失败：' + String((error && error.message) || error),
+            })
           }
         } finally {
           if (controller === abort) controller = null
@@ -4261,13 +5599,25 @@ window.__ModuleLoader__.load({
         set({ message })
       }
 
+      const markApplied = () => {
+        if (state.result && state.result.review) set({ result: { ...state.result, applied: true } })
+      }
+
       const clear = (key) => {
         try {
           if (key) localStorage.removeItem(key)
         } catch {
           // Nothing stored.
         }
-        set({ status: 'idle', stream: '', result: null, message: '对话已清除', usage: null, history: [] })
+        set({
+          status: 'idle',
+          stream: '',
+          result: null,
+          message: '对话已清除',
+          usage: null,
+          history: [],
+          operation: null,
+        })
       }
 
       const setHistory = (history) => {
@@ -4283,6 +5633,7 @@ window.__ModuleLoader__.load({
         start,
         clear,
         setMessage,
+        markApplied,
         setHistory,
       }
     })()
@@ -5091,7 +6442,14 @@ window.__ModuleLoader__.load({
                   justifyContent: 'center',
                   overflow: 'hidden',
                 },
-                skin && skin.root,
+                // `flush` drops the root's own light panel (background + radius): a
+                // host that already paints a surface behind the viewer — the online
+                // stage's dotted desk — must not get a second panel on top of it.
+                props.flush
+                  ? skin
+                    ? Object.assign({}, skin.root, { background: 'transparent', borderRadius: 0 })
+                    : null
+                  : skin && skin.root,
               )
             : Object.assign({}, VIEWER_BACKDROP, { animation: fadeAnimation }),
           onClick: embedded ? undefined : requestClose,
@@ -5146,7 +6504,13 @@ window.__ModuleLoader__.load({
             },
             h(
               'div',
-              { ref: stageRef, style: VIEWER_STAGE },
+              // A `flush` host needs room around the picture for its shadow to
+              // spread into, so the stage is inset rather than the picture: a small
+              // picture keeps its natural size and still gets a halo all round.
+              {
+                ref: stageRef,
+                style: props.flush ? Object.assign({}, VIEWER_STAGE, { padding: '24px 24px 80px' }) : VIEWER_STAGE,
+              },
               h('img', {
                 ref: imgRef,
                 src: current.url,
@@ -5165,6 +6529,16 @@ window.__ModuleLoader__.load({
                   cursor: scale > 1 ? (dragging ? 'grabbing' : 'grab') : 'default',
                   touchAction: 'none',
                   userSelect: 'none',
+                  // The full-screen viewer floats the picture on black, so it carries
+                  // a heavy halo. A `flush` host already sits on its own surface: give
+                  // the picture a light shadow that spreads evenly in every direction
+                  // (no offset), with a hairline ring so a white picture still reads
+                  // against a pale desk.
+                  boxShadow: props.flush
+                    ? light
+                      ? '0 0 0 1px rgba(0,0,0,.06), 0 0 18px rgba(0,0,0,.10)'
+                      : '0 0 0 1px rgba(255,255,255,.08), 0 0 18px rgba(0,0,0,.45)'
+                    : VIEWER_IMAGE.boxShadow,
                 }),
                 onClick: (event) => event.stopPropagation(),
                 onPointerDown: onImagePointerDown,
@@ -6511,6 +7885,9 @@ window.__ModuleLoader__.load({
     /** The board may take more of the viewport now that the two control rows share
      *  one line. */
     const BOARD_MAX_HEIGHT = '50vh'
+    const CANVAS_SPRING_EASE = 'linear(0, 0.0304, 0.1067, 0.2102, 0.3262, 0.4443, 0.557, 0.6596, 0.7494, 0.8253, 0.8872, 0.9362, 0.9733, 1.0003, 1.0188, 1.0304, 1.0366, 1.0388, 1.038, 1.0353, 1.0315, 1.027, 1.0224, 1.018, 1.0139, 1.0103, 1.0073, 1.0048, 1.0028, 1.0013, 1.0002)'
+    const CANVAS_SEG_CSS = '@keyframes dshCanvasPanelIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}.dshCanvasSeg{position:relative;isolation:isolate;display:inline-grid;grid-auto-flow:column;grid-auto-columns:1fr;padding:2px;gap:2px}.dshCanvasSeg>button{position:relative!important;z-index:1!important;justify-content:center}.dshCanvasSegThumb{position:absolute;top:2px;bottom:2px;left:2px;z-index:0;width:calc(50% - 3px);pointer-events:none;border-radius:7px;background:var(--dsw-alias-bg-base);box-shadow:0 1px 3px rgba(0,0,0,.1);transition:transform 360ms ' + CANVAS_SPRING_EASE + '}.dshCanvasSegKind .dshCanvasSegThumb{width:calc(33.3333% - 2.6667px)}.dshCanvasSegEditor:has(>button:nth-of-type(2)[aria-selected=true]) .dshCanvasSegThumb{transform:translateX(calc(100% + 2px))}.dshCanvasSegKind:has(>button:nth-of-type(2)[aria-pressed=true]) .dshCanvasSegThumb{transform:translateX(calc(100% + 2px))}.dshCanvasSegKind:has(>button:nth-of-type(3)[aria-pressed=true]) .dshCanvasSegThumb{transform:translateX(calc(200% + 4px))}@media(prefers-reduced-motion:reduce){.dshComfySurface-light *,.dshComfySurface-dark *{animation-duration:.01ms!important;transition-duration:.01ms!important}}'
+    const CANVAS_WIDE_CSS = ".dshComfyCanvasHead{flex-wrap:wrap!important}\n.dshComfyCanvasHead>.dshComfyWorkflowBox{order:1}\n.dshComfyCanvasHead>.dshComfySpecBar{order:3;flex:1 1 100%!important;width:100%!important;box-sizing:border-box}\n.dshComfyCanvasHead>button,.dshComfyCanvasHead>div[data-dsh-canvas-more]{order:2}\n@container (min-width:800px){\n.dshComfyCanvasHead>.dshComfyWorkflowBox{flex:1 1 110px!important;min-width:80px!important}\n.dshComfyCanvasHead>.dshComfySpecBar{order:2;flex:1 1 380px!important;width:auto!important;max-width:500px;padding:0!important;border-bottom:0!important;background-color:transparent!important}\n.dshComfyCanvasHead>button,.dshComfyCanvasHead>div[data-dsh-canvas-more]{order:3}\n}"
     const SHELL = {
       zoom: UI_SCALE,
       display: 'flex',
@@ -8249,16 +9626,17 @@ window.__ModuleLoader__.load({
           '.dshCanvasOption:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}',
           '.dshCanvasOption[data-on="true"]{background:var(--dsw-alias-state-business-primary);color:var(--dshcomfy-on-brand, #ffffff)}',
           '.dshCanvasBoxItem:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}',
-          '.dshCanvasBoxItem{appearance:none;display:flex;align-items:center;gap:5px;width:100%;box-sizing:border-box;font:inherit;font-size:10px;padding:3px 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--dsw-alias-label-secondary);cursor:pointer;text-align:left;outline:none}',
+          '.dshCanvasBoxItem{appearance:none;display:flex;align-items:center;gap:5px;width:100%;box-sizing:border-box;font:inherit;font-size:10px;padding:4px 6px;border:1px solid transparent;border-radius:6px;background:transparent;color:var(--dsw-alias-label-primary);cursor:pointer;text-align:left;outline:none}',
           '.dshCanvasBoxItem:hover{background:var(--dsw-alias-bg-layer-2)}',
           '.dshCanvasBoxItem:focus:not(:focus-visible){outline:none}',
-          '.dshCanvasBoxItem[data-on="true"]{background:var(--dsw-alias-bg-layer-1);border-color:var(--dsw-alias-border-l2);color:var(--dsw-alias-label-primary)}',
+          '.dshCanvasBoxItem[data-on="true"]{background:color-mix(in srgb,var(--dsw-alias-state-business-primary) 13%,var(--dsw-alias-bg-base));border-color:color-mix(in srgb,var(--dsw-alias-state-business-primary) 38%,transparent);color:var(--dsw-alias-label-primary);font-weight:600}',
           '@keyframes dshComfyOverlayIn{from{opacity:0}to{opacity:1}}',
           '@keyframes dshComfyOverlayOut{from{opacity:1}to{opacity:0}}',
           '@keyframes dshComfyPanelIn{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:scale(1)}}',
           '@keyframes dshComfyPanelOut{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.98)}}',
           '@keyframes dshComfySpin{to{transform:rotate(360deg)}}',
-          '@keyframes dshComfyDropIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}',
+          '@keyframes dshComfyDropIn{from{opacity:0;transform:translateY(-4px) scale(.97)}to{opacity:1;transform:none}}',
+          '@keyframes dshComfyDropOut{from{opacity:1;transform:none}to{opacity:0;transform:translateY(-3px) scale(.98)}}',
           '@keyframes dshComfyJobSlide{0%{transform:translateX(-110%)}100%{transform:translateX(360%)}}',
           '@keyframes dshComfyJobPulse{0%,100%{opacity:.45}50%{opacity:1}}',
           '@keyframes dshComfyGlowInBlue{from{box-shadow:0 0 0 color-mix(in srgb, var(--dsw-alias-state-business-primary) 0%, transparent)}to{box-shadow:0 0 18px color-mix(in srgb, var(--dsw-alias-state-business-primary) 72%, transparent)}}',
@@ -8440,11 +9818,13 @@ window.__ModuleLoader__.load({
     }
 
     function writeDraft(file, value, prefix) {
-      if (!file) return
+      if (!file) return false
       try {
         localStorage.setItem(draftKeyOf(file, prefix), JSON.stringify(value))
+        return true
       } catch {
         // Storage unavailable or full: editing still works in memory.
+        return false
       }
     }
 
@@ -8534,6 +9914,43 @@ window.__ModuleLoader__.load({
       const width = Math.max(step, Math.round(Math.sqrt(area * ratio) / step) * step)
       const height = Math.max(step, Math.round(Math.sqrt(area / ratio) / step) * step)
       return { width, height }
+    }
+
+    /** Stable Agent-facing ratio id ("3:4") mapped to the UI label ("3:4 (Portrait Standard)"). */
+    function collabRatioId(label) {
+      const match = /^\s*(\d+\s*:\s*\d+)/.exec(String(label || ''))
+      return match ? match[1].replace(/\s+/g, '') : ''
+    }
+    function collabRatioChoices(labels) {
+      const choices = []
+      for (const label of Array.isArray(labels) ? labels : []) {
+        const id = collabRatioId(label)
+        if (id && !choices.some((choice) => choice.id === id)) choices.push({ id, label: String(label) })
+      }
+      return choices
+    }
+
+    /** Scale canvas boxes/guides with the same maths used by the workspace UI. */
+    function collabScaleCanvasLayout(state, nextRatio, nextMegapixels, multiple) {
+      const target = resolveSize(nextRatio, nextMegapixels, multiple)
+      const oldSize = (state && state.size) || { width: target.width, height: target.height }
+      if (target.width === oldSize.width && target.height === oldSize.height) {
+        return { size: target, boxes: state.boxes || [], guides: state.guides || [], resized: false }
+      }
+      const sx = target.width / Math.max(1, oldSize.width)
+      const sy = target.height / Math.max(1, oldSize.height)
+      const boxes = (state.boxes || []).map((box) => ({
+        ...box,
+        x: Math.round(Math.min(Math.max(box.x * sx, 0), Math.max(0, target.width - 1))),
+        y: Math.round(Math.min(Math.max(box.y * sy, 0), Math.max(0, target.height - 1))),
+        width: Math.max(8, Math.round(box.width * sx)),
+        height: Math.max(8, Math.round(box.height * sy)),
+      }))
+      const guides = (state.guides || []).map((guide) => ({
+        ...guide,
+        pos: Math.round(guide.pos * (guide.axis === 'h' ? sy : sx)),
+      }))
+      return { size: target, boxes, guides, resized: true }
     }
 
     /** Drag a box; the pointer delta is converted back into canvas units. */
@@ -8749,6 +10166,7 @@ window.__ModuleLoader__.load({
                   width: 'min(100%, calc(' + (props.maxHeight || BOARD_MAX_HEIGHT) + ' * ' + ratio + '))',
                   aspectRatio: props.width + ' / ' + props.height,
                 },
+            props.readOnly ? { pointerEvents: 'none', cursor: 'default' } : null,
           ),
           onPointerDown: (event) => {
             // Left click only: a right press belongs to the context menu.
@@ -8891,7 +10309,7 @@ window.__ModuleLoader__.load({
                     ? h('div', { style: INLINE_TEXT }, body)
                     : h('span', { style: LABEL_CHIP }, boxLabel(box))
                 })(),
-            props.selected === index && props.editing !== index
+            !props.readOnly && props.selected === index && props.editing !== index
               ? h(
                   'div',
                   {
@@ -8914,7 +10332,7 @@ window.__ModuleLoader__.load({
                   h(Icon, { name: 'move-diagonal', size: 10 }),
                 )
               : null,
-            props.rotatable && props.selected === index && props.editing !== index
+            !props.readOnly && props.rotatable && props.selected === index && props.editing !== index
               ? h('div', {
                   style: {
                     position: 'absolute',
@@ -8977,6 +10395,8 @@ window.__ModuleLoader__.load({
           typeof window.matchMedia === 'function' &&
           window.matchMedia('(prefers-reduced-motion: reduce)').matches,
       )
+      const menuPresence = useDialogPresence(open, 130)
+      const menuClosing = menuPresence.closing && !open
       const boxRef = useRef(null)
       const menuRef = useRef(null)
       const triggerRef = useRef(null)
@@ -9036,10 +10456,7 @@ window.__ModuleLoader__.load({
       // The menu is portaled to <body> and positioned in viewport coordinates, so
       // narrow side columns never clip it and it can never widen a flex row.
       useEffect(() => {
-        if (!open) {
-          setCoords(null)
-          return undefined
-        }
+        if (!open) return undefined
         const update = () => {
           const node = triggerRef.current
           if (!node) return
@@ -9072,6 +10489,13 @@ window.__ModuleLoader__.load({
           window.removeEventListener('scroll', update, true)
         }
       }, [open, props.menuAlign, props.menuMinWidth, props.menuPlacement])
+
+      // Keep the last coordinates through the close animation; clear them only
+      // after the portal has actually unmounted, so reopening never flashes at
+      // the previous position.
+      useEffect(() => {
+        if (!open && !menuPresence.shown) setCoords(null)
+      }, [open, menuPresence.shown])
 
       const groups = Array.isArray(props.groups) ? props.groups : null
       const choices = groups ? groups.flatMap((group) => group.options || []) : props.options || []
@@ -9162,7 +10586,7 @@ window.__ModuleLoader__.load({
         : null
 
       const menu =
-        open && coords
+        menuPresence.shown && coords
           ? h(
               'div',
               {
@@ -9177,10 +10601,14 @@ window.__ModuleLoader__.load({
                   minWidth: coords.width,
                   maxHeight: coords.maxHeight,
                   right: 'auto',
+                  transformOrigin: coords.placement === 'up' ? 'center bottom' : 'center top',
+                  pointerEvents: menuClosing ? 'none' : undefined,
                   animation:
-                    reducedMotion || coords.placement === 'up'
-                      ? 'dshComfyOverlayIn 120ms ease both'
-                      : 'dshComfyDropIn 140ms cubic-bezier(0.23, 1, 0.32, 1) both',
+                    reducedMotion
+                      ? (menuClosing ? 'dshComfyOverlayOut 100ms ease-out both' : 'dshComfyOverlayIn 120ms ease both')
+                      : menuClosing
+                        ? 'dshComfyDropOut 120ms cubic-bezier(0.23, 1, 0.32, 1) both'
+                        : 'dshComfyDropIn 160ms cubic-bezier(0.23, 1, 0.32, 1) both',
                 }),
               },
               choices.length > 8 || props.search === true
@@ -9233,12 +10661,13 @@ window.__ModuleLoader__.load({
           {
             ref: triggerRef,
             type: 'button',
+            disabled: Boolean(props.disabled),
             className: 'dshCanvasPicker' + (props.triggerClassName ? ' ' + props.triggerClassName : ''),
             'data-dark': dark ? 'true' : undefined,
             title: props.title,
             // A flex row with an empty label collapses to its padding; keep the
             // trigger at a usable height even before a value is picked.
-            style: Object.assign({ minHeight: 22 }, props.triggerStyle || null),
+            style: Object.assign({ minHeight: 22 }, props.triggerStyle || null, props.disabled ? { opacity: 0.62, cursor: 'default' } : null),
             onClick: () => {
               if (!open) {
                 setQuery('')
@@ -9298,9 +10727,11 @@ window.__ModuleLoader__.load({
         const options = group.models.map((model) => {
           const key = routeKey(group.id, model.id)
           known.add(key)
+          const canSeeImages = Array.isArray(model.inputModalities) && model.inputModalities.includes('image')
           return {
             value: key,
-            label: model.badge ? model.name + ' · ' + model.badge : model.name,
+            label:
+              (model.badge ? model.name + ' · ' + model.badge : model.name) + (canSeeImages ? ' · 可看图' : ''),
             title: (group.name || group.id) + ' / ' + model.id + (model.description ? '\n' + model.description : ''),
           }
         })
@@ -10476,116 +11907,370 @@ window.__ModuleLoader__.load({
     function Inspector(props) {
       const box = props.box
       const meta = box.metadata || {}
+      const readOnly = props.readOnly === true
       const type = meta.type || 'obj'
-      const patchMeta = (patch) => props.onChange({ metadata: { ...meta, ...patch } })
-      const patchBox = (patch) => props.onChange(patch)
-
+      const kind = type === 'text' ? 'text' : meta.character ? 'character' : 'object'
+      const [geometryOpen, setGeometryOpen] = useState(false)
+      const patchMeta = (patch) => { if (!readOnly) props.onChange({ metadata: { ...meta, ...patch } }) }
+      const patchBox = (patch) => { if (!readOnly) props.onChange(patch) }
+      const setKind = (next) => {
+        if (readOnly) return
+        if (next === 'text') patchMeta({ type: 'text' })
+        else patchMeta({ type: 'obj', character: next === 'character' })
+      }
+      const kindButton = (value, label) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            'aria-pressed': kind === value ? 'true' : 'false',
+            disabled: readOnly,
+            onClick: () => setKind(value),
+            style: {
+              height: 25,
+              padding: '0 8px',
+              border: 0,
+              borderRadius: 7,
+              background: 'transparent',
+              color: kind === value ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+              fontWeight: kind === value ? 650 : 400,
+              font: 'inherit',
+              fontSize: 11,
+              whiteSpace: 'nowrap',
+              cursor: readOnly ? 'default' : 'pointer',
+            },
+          },
+          label,
+        )
       const numeric = (key, label) =>
         h(
-          'div',
-          { key, style: NUM_CELL },
-          h('span', { style: NUM_LABEL }, label),
+          'label',
+          { key, style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0, color: 'var(--dsw-alias-label-secondary)', fontSize: 10 } },
+          h('span', { style: { flex: 'none', width: 13 } }, label),
           h('input', {
             type: 'number',
             value: box[key],
-            style: Object.assign({}, INPUT, NUM),
+            'aria-label': label,
+            readOnly,
+            style: Object.assign({}, INPUT, { width: '100%', minWidth: 0, height: 28, padding: '0 5px', fontSize: 11, fontVariantNumeric: 'tabular-nums' }),
             onChange: (event) => patchBox({ [key]: Number(event.target.value) || 0 }),
           }),
         )
-
+      const fieldStyle = Object.assign({}, FIELD_LABEL, { marginBottom: 4 })
+      const textStyle = Object.assign({}, AREA, {
+        width: '100%',
+        boxSizing: 'border-box',
+        minHeight: 64,
+        padding: '7px 8px',
+        fontSize: 11,
+        lineHeight: 1.55,
+        borderColor: String(meta.desc || '').trim()
+          ? 'var(--dsw-alias-border-l2)'
+          : 'var(--dsw-alias-state-error-primary)',
+      })
       return h(
         'div',
-        { style: INSPECTOR },
+        { style: { display: 'flex', flexDirection: 'column', gap: 8, padding: '10px 12px 14px', minWidth: 0 } },
         h(
           'div',
-          { style: INSPECTOR_HEAD },
-          h('span', { style: { fontWeight: 600, fontSize: 12 } }, '画框 ' + (props.index + 1)),
-          h('span', { style: Object.assign({}, NUM, { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' }) },
-            box.width + ' × ' + box.height),
+          { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', minWidth: 0 } },
+          h('span', { style: { fontWeight: 650, fontSize: 12, fontVariantNumeric: 'tabular-nums' } }, '画框 #' + (props.index + 1)),
+          h(
+            'div',
+            { role: 'group', 'aria-label': '画框类型', className: 'dshCanvasSeg dshCanvasSegKind', style: { display: 'inline-grid', gridAutoFlow: 'column', gridAutoColumns: '1fr', alignItems: 'center', gap: 2, padding: 2, borderRadius: 9, background: 'var(--dsw-alias-bg-layer-2)', flex: 'none' } },
+            h('span', { className: 'dshCanvasSegThumb', 'aria-hidden': true }),
+            kindButton('character', '角色'),
+            kindButton('object', '物件'),
+            kindButton('text', '文字'),
+          ),
           h('span', { style: { flex: 1 } }),
-          h('button', { className: 'dshCanvasBtn', 'data-tone': 'danger', onClick: props.onRemove }, '删除'),
+          h('button', { type: 'button', className: 'dshCanvasBtn', 'data-tone': 'danger', disabled: readOnly, onClick: props.onRemove }, '删除'),
         ),
         h(
           'div',
-          { style: { marginBottom: 16 } },
-          h('span', { style: FIELD_LABEL }, '类型'),
-          h(SegmentToggle, {
-            value: type,
-            options: [
-              { value: 'obj', label: '画面元素' },
-              { value: 'text', label: '文字' },
-            ],
-            onChange: (value) => patchMeta({ type: value }),
-          }),
-        ),
-        type === 'text'
-          ? h(
-              'div',
-              { style: { marginBottom: 14 } },
-              h('label', { style: FIELD_LABEL }, '文字'),
-              h('input', {
-                value: meta.text || '',
-                style: INPUT,
-                placeholder: '框里要出现的文字',
-                onChange: (event) => patchMeta({ text: event.target.value }),
-              }),
-            )
-          : h(
-              'div',
-              { style: { marginBottom: 14 } },
-              h(
-                'label',
-                {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 7,
-                    fontSize: 11,
-                    cursor: 'pointer',
-                    color: 'var(--dsw-alias-label-primary)',
-                  },
-                },
+          { style: { display: 'flex', flexDirection: 'column', gap: 9, minWidth: 0 } },
+          h(
+            'div',
+            null,
+            h(
+              'label',
+              { style: fieldStyle },
+              kind === 'text' ? '文字样式' : '画框描述',
+              String(meta.desc || '').trim()
+                ? null
+                : h('span', { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 6 } }, '必填'),
+            ),
+            h('textarea', {
+              value: meta.desc || '',
+              rows: 2,
+              readOnly,
+              style: textStyle,
+              placeholder: kind === 'text'
+                ? '这个字长什么样：字体、颜色、粗细、有无底色边框'
+                : '这个框里画什么（会作为该框的 caption）',
+              onChange: (event) => patchMeta({ desc: event.target.value }),
+            }),
+          ),
+          kind === 'text'
+            ? h(
+                'div',
+                null,
+                h('label', { style: fieldStyle }, '画面文字'),
                 h('input', {
-                  type: 'checkbox',
-                  checked: Boolean(meta.character),
-                  onChange: (event) => patchMeta({ character: event.target.checked }),
+                  value: meta.text || '',
+                  readOnly,
+                  style: Object.assign({}, INPUT, { width: '100%', boxSizing: 'border-box', height: 30, padding: '0 8px', fontSize: 11 }),
+                  placeholder: '画在画面里的文字',
+                  onChange: (event) => patchMeta({ text: event.target.value }),
                 }),
-                h('span', null, '标记为人物（character）'),
+              )
+            : null,
+        ),
+        h(
+          'div',
+          { style: { overflow: 'hidden', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8 } },
+          h(
+            'button',
+            {
+              type: 'button',
+              'aria-expanded': geometryOpen ? 'true' : 'false',
+              onClick: () => setGeometryOpen(!geometryOpen),
+              style: { width: '100%', boxSizing: 'border-box', display: 'flex', alignItems: 'center', gap: 5, height: 34, padding: '0 9px', border: 0, background: 'transparent', color: 'var(--dsw-alias-label-secondary)', font: 'inherit', fontSize: 11, cursor: 'pointer', textAlign: 'left' },
+            },
+            h('span', null, '位置与尺寸'),
+            h('span', { style: { marginLeft: 'auto', fontSize: 10, fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' } }, 'x ' + box.x + ' · y ' + box.y + ' · ' + box.width + ' × ' + box.height),
+            h('span', { style: { marginLeft: 2, transform: geometryOpen ? 'rotate(180deg)' : 'none', transition: 'transform 160ms cubic-bezier(.23,1,.32,1)' } }, '▾'),
+          ),
+          h(
+            'div',
+            { style: { display: 'grid', gridTemplateRows: geometryOpen ? '1fr' : '0fr', opacity: geometryOpen ? 1 : 0, transition: 'grid-template-rows 220ms cubic-bezier(.23,1,.32,1), opacity 160ms ease' } },
+            h(
+              'div',
+              { style: { minHeight: 0, overflow: 'hidden' } },
+              h(
+                'div',
+                { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '8px 10px', padding: 9, borderTop: '1px solid var(--dsw-alias-border-l2)' } },
+                numeric('x', 'X'),
+                numeric('y', 'Y'),
+                numeric('width', '宽'),
+                numeric('height', '高'),
               ),
             ),
+          ),
+        ),
+      )
+    }
+
+    /**
+     * Read-only narrow view of the Image workbench's current board.
+     * The board widgets are shared with CanvasTab/CanvasWorkspace; edits stay
+     * in the workbench and are projected here after each state revision.
+     */
+    function CanvasMirrorView(props) {
+      const snapshot = props.snapshot
+      const exit = h(
+        'button',
+        { type: 'button', className: 'dshCanvasBtn', onClick: props.onExit, title: '解除镜像，恢复侧栏自己的画板' },
+        '解除镜像',
+      )
+      const shell = Object.assign({}, SHELL, { overflowY: 'auto' })
+      if (!snapshot) {
+        return h(
+          'div',
+          { style: shell, className: props.night ? 'dshComfySurface-dark' : 'dshComfySurface-light' },
+          h(Styles),
+          h(
+            'div',
+            { style: Object.assign({}, HEAD, { gap: 8 }) },
+            h('span', { style: { fontWeight: 600, fontSize: 12 } }, '镜像模式'),
+            h('span', { style: { flex: 1 } }),
+            exit,
+          ),
+          h(
+            'div',
+            { style: Object.assign({}, EMPTY, { lineHeight: 1.7 }) },
+            '尚未收到 Image 工作台数据。请先打开 Image 工作台；当前画板会自动投影到这个侧栏视图。',
+          ),
+        )
+      }
+      const size = snapshot.size || { width: 0, height: 0 }
+      const boxes = Array.isArray(snapshot.boxes) ? snapshot.boxes : []
+      const ratio = collabRatioId(snapshot.ratio) || snapshot.ratio || '—'
+      const chip = (label, value) =>
+        h(
+          'span',
+          {
+            key: label,
+            style: {
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              padding: '3px 6px',
+              border: '1px solid var(--dsw-alias-border-l2)',
+              borderRadius: 6,
+              background: 'var(--dsw-alias-bg-layer-1)',
+              whiteSpace: 'nowrap',
+            },
+          },
+          h('span', { style: { opacity: 0.68 } }, label),
+          h('span', null, value),
+        )
+      const textBlock = (title, text) =>
         h(
           'div',
-          null,
+          { style: { minWidth: 0 } },
+          h('div', { style: Object.assign({}, FIELD_LABEL, { marginBottom: 4 }) }, title),
           h(
-            'label',
-            { style: FIELD_LABEL },
-            '描述',
-            String(meta.desc || '').trim()
-              ? null
-              : h(
-                  'span',
-                  { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 6 } },
-                  '必填',
-                ),
+            'div',
+            {
+              style: {
+                maxHeight: 116,
+                overflowY: 'auto',
+                whiteSpace: 'pre-wrap',
+                wordBreak: 'break-word',
+                padding: '7px 8px',
+                border: '1px solid var(--dsw-alias-border-l2)',
+                borderRadius: 7,
+                background: 'var(--dsw-alias-bg-layer-1)',
+                fontSize: 11,
+                lineHeight: 1.55,
+              },
+            },
+            text || '（未填写）',
           ),
-          h('textarea', {
-            value: meta.desc || '',
-            style: Object.assign({}, AREA, {
-              borderColor: String(meta.desc || '').trim()
-                ? 'var(--dsw-alias-border-l2)'
-                : 'var(--dsw-alias-state-error-primary)',
-            }),
-            placeholder: meta.type === 'text'
-              ? '这个字长什么样：字体、颜色、粗细、有无底色边框'
-              : '这个框里画什么（会作为该框的 caption）',
-            onChange: (event) => patchMeta({ desc: event.target.value }),
-          }),
+        )
+      return h(
+        'div',
+        { style: shell, className: props.night ? 'dshComfySurface-dark' : 'dshComfySurface-light' },
+        h(Styles),
+        h(
+          'div',
+          { style: Object.assign({}, HEAD, { gap: 7, flexWrap: 'wrap', padding: '10px 12px' }) },
+          h(
+            'span',
+            {
+              style: {
+                flex: 'none',
+                padding: '2px 6px',
+                borderRadius: 999,
+                background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 13%, transparent)',
+                color: 'var(--dsw-alias-state-business-primary)',
+                fontSize: 10,
+                fontWeight: 650,
+              },
+            },
+            '镜像 · 只读',
+          ),
+          h(
+            'span',
+            {
+              style: { flex: '1 1 110px', minWidth: 0, fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: snapshot.file,
+            },
+            snapshot.file,
+          ),
+          exit,
         ),
-        h('div', { style: NUM_GRID }, numeric('x', 'x'), numeric('y', 'y'), numeric('width', '宽'), numeric('height', '高')),
+        h(
+          'div',
+          {
+            style: {
+              flex: 'none',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 5,
+              flexWrap: 'wrap',
+              padding: '8px 12px',
+              borderBottom: '1px solid var(--dsw-alias-border-l2)',
+              fontSize: 10,
+              color: 'var(--dsw-alias-label-secondary)',
+            },
+          },
+          chip('画布', size.width + ' × ' + size.height),
+          chip('比例', ratio),
+          chip('MP', String(snapshot.megapixels)),
+          snapshot.referenceUrl ? chip('参考', snapshot.referenceOpacity + '%') : null,
+          h('span', { style: { marginLeft: 'auto', opacity: 0.72 } }, '跟随 Image 工作台'),
+        ),
+        h(
+          'div',
+          { style: { flex: 'none', padding: '10px 12px 8px' } },
+          h('div', { style: BOARD_WRAP },
+            h(Board, {
+              width: size.width,
+              height: size.height,
+              boxes,
+              selected: null,
+              guides: snapshot.guides || [],
+              readOnly: true,
+              maxHeight: '36vh',
+              reference: snapshot.referenceUrl
+                ? { url: snapshot.referenceUrl, opacity: snapshot.referenceOpacity / 100 }
+                : null,
+            }),
+          ),
+        ),
+        h(
+          'div',
+          {
+            style: {
+              flex: 'none',
+              display: 'flex',
+              flexDirection: 'column',
+              gap: 9,
+              padding: '0 12px 14px',
+            },
+          },
+          textBlock('整图描述', snapshot.summary),
+          snapshot.negative ? textBlock('负面提示词', snapshot.negative) : null,
+          h(
+            'div',
+            null,
+            h('div', { style: Object.assign({}, FIELD_LABEL, { marginBottom: 4 }) }, '画框 ' + boxes.length + ' · 只读'),
+            boxes.length > 0
+              ? h(
+                  'div',
+                  {
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                      maxHeight: 140,
+                      overflowY: 'auto',
+                      padding: 3,
+                      border: '1px solid var(--dsw-alias-border-l2)',
+                      borderRadius: 7,
+                    },
+                  },
+                  ...boxes.map((box, index) =>
+                    h(
+                      'div',
+                      {
+                        key: index,
+                        style: { display: 'flex', alignItems: 'baseline', gap: 6, padding: '3px 5px', fontSize: 10.5, minWidth: 0 },
+                      },
+                      h('span', { style: { flex: 'none', opacity: 0.6, fontVariantNumeric: 'tabular-nums' } }, '#' + (index + 1)),
+                      h('span', { style: { flex: 'none', color: 'var(--dsw-alias-label-secondary)' } }, boxKind(box)),
+                      h('span', { style: { flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }, title: boxLabel(box) }, boxLabel(box)),
+                    ),
+                  ),
+                )
+              : h('div', { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 11 } }, '工作台当前没有画框'),
+          ),
+          h(
+            'div',
+            { style: { color: 'var(--dsw-alias-label-secondary)', fontSize: 10, lineHeight: 1.55, opacity: 0.78 } },
+            '此视图跟随 Image 工作台与 Agent 修改，侧栏内不可编辑；解除镜像后回到自己的画板。',
+          ),
+        ),
       )
     }
 
     function CanvasTab(props) {
+      const [mirrorPref, setMirrorPref] = usePref('canvasMirror')
+      const mirrorOn = mirrorPref === true
+      const [mirrorSnapshot, setMirrorSnapshot] = useState(() => mossMirrorStore.get())
+      useEffect(() => mossMirrorStore.subscribe(setMirrorSnapshot), [])
       const [files, setFiles] = useState(null)
       const [file, setFile] = usePref('canvasFile')
       const [nodeId, setNodeId] = useState(null)
@@ -10634,10 +12319,45 @@ window.__ModuleLoader__.load({
       const [preview, setPreview] = useState(false)
       const [trackedJob, setTrackedJob] = useState(() => jobStore.get())
       const [quickMissing, setQuickMissing] = useState(null)
+      const [editorTab, setEditorTab] = useState('summary')
+      const [boxListOpen, setBoxListOpen] = useState(false)
+      const [moreOpen, setMoreOpen] = useState(false)
+      const [negativeOpen, setNegativeOpen] = useState(false)
+      const [toastVisible, setToastVisible] = useState(false)
+      const [mossPromptPresets, setMossPromptPresets] = usePref('mossPromptPresets')
+      const [mossPresetActiveId, setMossPresetActiveId] = usePref('mossPresetActiveId')
+      const [mossPresetEnabled, setMossPresetEnabled] = usePref('mossPresetEnabled')
+      const [presetDialogOpen, setPresetDialogOpen] = useState(false)
+      const mossPresets = cleanMossPresetList(mossPromptPresets)
+      const activeMossPreset = mossPresets.find((item) => item.id === mossPresetActiveId) || null
+      const mossPresetHasText = Boolean(activeMossPreset && (String(activeMossPreset.positive || '').trim() || String(activeMossPreset.negative || '').trim()))
+      const mossPresetApplied = Boolean(activeMossPreset && mossPresetEnabled && mossPresetHasText)
+      const effectiveSummary = appendPresetText(summary, mossPresetApplied ? activeMossPreset.positive : '')
+      const effectiveNegative = appendPresetText(negative, mossPresetApplied ? activeMossPreset.negative : '')
       // Generation meta of the picture currently used as the reference.
       const referenceMeta = referenceUrl && albumMetaByUrl[referenceUrl] ? albumMetaByUrl[referenceUrl] : null
 
       useEffect(() => jobStore.subscribe(() => setTrackedJob(jobStore.get())), [])
+      useEffect(() => {
+        if (!status) return undefined
+        setToastVisible(true)
+        const timer = setTimeout(() => setToastVisible(false), 5000)
+        return () => clearTimeout(timer)
+      }, [status])
+      useEffect(() => {
+        if (!moreOpen) return undefined
+        const close = (event) => {
+          if (event.target && event.target.closest && event.target.closest('[data-dsh-canvas-more]')) return
+          setMoreOpen(false)
+        }
+        const escape = (event) => { if (event.key === 'Escape') setMoreOpen(false) }
+        document.addEventListener('pointerdown', close, true)
+        document.addEventListener('keydown', escape)
+        return () => {
+          document.removeEventListener('pointerdown', close, true)
+          document.removeEventListener('keydown', escape)
+        }
+      }, [moreOpen])
 
       const [jobClock, setJobClock] = useState(() => Date.now())
       const trackedActive =
@@ -10778,6 +12498,8 @@ window.__ModuleLoader__.load({
         // caption and preset boxes straight back in, so clear the working copy.
         setBoxes([])
         setSelected(null)
+        setEditorTab('summary')
+        setBoxListOpen(false)
         setEditing(null)
         setSummary('')
         setDirty(false)
@@ -10959,6 +12681,7 @@ window.__ModuleLoader__.load({
         }
         setBoxes((current) => [...current, next])
         setSelected(boxes.length)
+        setEditorTab('box')
         setDirty(true)
       }
 
@@ -10974,6 +12697,7 @@ window.__ModuleLoader__.load({
         }
         setBoxes((current) => [...current, next])
         setSelected(boxes.length)
+        setEditorTab('box')
         setDirty(true)
       }
 
@@ -10982,6 +12706,7 @@ window.__ModuleLoader__.load({
         if (!removed) return
         setBoxes((current) => current.filter((_, at) => at !== index))
         setSelected(null)
+        setEditorTab('summary')
         setEditing(null)
         setDirty(true)
         // Keep the last removal so a right-click slip is one click away from undone.
@@ -11039,6 +12764,8 @@ window.__ModuleLoader__.load({
         setTimeout(() => {
           setBoxes([])
           setSelected(null)
+          setEditorTab('summary')
+          setBoxListOpen(false)
           setEditing(null)
           setLastRemoved(null)
           setDirty(true)
@@ -11131,12 +12858,14 @@ window.__ModuleLoader__.load({
 
       /** Direct preview: hand the current layout to ComfyUI without the agent. */
       const quickGenerate = async () => {
-        const plainPrompt = String(summary || '').trim()
+        // Fixed preset tails are joined only here; the editable summary and
+        // negative fields stay exactly what the user wrote.
+        const plainPrompt = String(effectiveSummary || '').trim()
         if (boxes.length === 0 && !plainPrompt) {
           setStatus('画布上还没有框：可以先写整图描述做文生图')
           return
         }
-        const layout = boxes.length > 0 ? buildMossLayout(summary, size.width, size.height, boxes) : null
+        const layout = boxes.length > 0 ? buildMossLayout(effectiveSummary, size.width, size.height, boxes) : null
         const stored = canvasModelsRef.current || {}
         let sampling = stored.sampling || {}
         if (sampling.seedMode === 'random') {
@@ -11159,7 +12888,7 @@ window.__ModuleLoader__.load({
               models,
               width: size.width,
               height: size.height,
-              negative,
+              negative: effectiveNegative,
             }),
           })
           const data = await res.json().catch(() => null)
@@ -11275,8 +13004,169 @@ window.__ModuleLoader__.load({
 
       // The overlay owns its open flag in the store: unmounting this tab (an agent
       // turn, a tab switch) must not slam the working view shut.
+      const toggleMirror = () => {
+        if (mirrorOn) { setMirrorPref(false); return }
+        if (!hasNode || !mirrorSnapshot) return
+        zoomStore.setOpen(false)
+        setSelected(null)
+        setEditorTab('summary')
+        setPreview(false)
+        setBoxListOpen(false)
+        setNegativeOpen(false)
+        setMirrorPref(true)
+      }
+      if (mirrorOn && !mirrorSnapshot) {
+        return h(CanvasMirrorView, {
+          snapshot: mirrorSnapshot,
+          night: canvasNight,
+          onExit: () => setMirrorPref(false),
+        })
+      }
+      const ownData = { file, size, boxes, guides, ratio, megapixels, multiple, summary, negative, referenceUrl, referenceOpacity, referenceKind, referenceName, selected }
+      {
+        const mirrorView = mirrorOn ? mirrorSnapshot : null
+        const readOnly = Boolean(mirrorView)
+        const file = mirrorView ? mirrorView.file : ownData.file
+        const size = mirrorView && mirrorView.size ? mirrorView.size : ownData.size
+        const boxes = mirrorView && Array.isArray(mirrorView.boxes) ? mirrorView.boxes : ownData.boxes
+        const guides = mirrorView && Array.isArray(mirrorView.guides) ? mirrorView.guides : ownData.guides
+        const ratio = mirrorView ? String(mirrorView.ratio || '') : ownData.ratio
+        const megapixels = mirrorView ? mirrorView.megapixels : ownData.megapixels
+        const multiple = mirrorView ? mirrorView.multiple : ownData.multiple
+        const summary = mirrorView ? String(mirrorView.summary || '') : ownData.summary
+        const negative = mirrorView ? String(mirrorView.negative || '') : ownData.negative
+        const referenceUrl = mirrorView ? String(mirrorView.referenceUrl || '') : ownData.referenceUrl
+        const referenceOpacity = mirrorView ? mirrorView.referenceOpacity : ownData.referenceOpacity
+        const referenceKind = readOnly
+          ? referenceUrl
+            ? referenceOptions.some((option) => option.url === referenceUrl) ? 'album' : 'file'
+            : ''
+          : ownData.referenceKind
+        const referenceName = readOnly ? '工作台当前参考图' : ownData.referenceName
+        const selected = readOnly && (ownData.selected === null || ownData.selected >= boxes.length)
+          ? null
+          : ownData.selected
+        const hasNode = readOnly || nodeId !== null
+        const workflowChoices = (files || []).map((item) => ({ value: item.name, label: item.name }))
+        if (readOnly && file && !workflowChoices.some((item) => item.value === file)) workflowChoices.unshift({ value: file, label: file })
+        const ratioChoices = ratioOptions.length ? ratioOptions : (readOnly && mirrorView && mirrorView.ratio ? [mirrorView.ratio] : [])
       let body
-      if (error) {
+      const specsBar = readOnly || (!error && Array.isArray(files) && files.length > 0 && hasNode)
+        ?           h(
+            'div',
+            {
+              className: 'dshComfySpecBar',
+              style: { minWidth: 0 },
+            },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 5, minWidth: 0 } },
+              ratioChoices.length > 0
+                ? h(
+                    React.Fragment,
+                    null,
+                    h('span', { style: RES_LABEL }, '比例'),
+                    h(
+                      'div',
+                      { style: { flex: '1.25 1 0', minWidth: 0, maxWidth: 82 } },
+                      h(Dropdown, {
+                        title: '画布比例',
+                        disabled: readOnly,
+                        placeholder: '选择比例',
+                        value: ratio || ratioChoices[0] || '',
+                        options: ratioChoices.map((option) => ({
+                          value: option,
+                          label: collabRatioId(option) || option,
+                        })),
+                        onPick: (value) => applyResolution(value, megapixels),
+                        boxStyle: { minWidth: 0 },
+                        dark: canvasNight,
+                      }),
+                    ),
+                    h('span', { style: RES_LABEL }, 'MP'),
+                    h('input', {
+                      type: 'number',
+                      value: megapixels,
+                      min: mpMeta.min,
+                      max: mpMeta.max,
+                      step: mpMeta.step,
+                      style: Object.assign({}, RES_MP, NUM, { width: 44, minWidth: 0, boxSizing: 'border-box' }),
+                      title: '百万像素',
+                      'aria-label': '百万像素',
+                      readOnly: readOnly,
+                      onChange: (event) => {
+                        const next = Number(event.target.value)
+                        if (Number.isFinite(next) && next > 0) {
+                          applyResolution(ratio || ratioChoices[0], next)
+                        }
+                      },
+                    }),
+                  )
+                : null,
+              h('span', { style: RES_LABEL }, '参考'),
+              h(
+                'div',
+                { style: { flex: '1 1 0', minWidth: 0, maxWidth: 176 } },
+                h(Dropdown, {
+                  title: '参考图（来自 ComfyUI 相册）',
+                  disabled: readOnly,
+                  placeholder: '选择参考图',
+                  value: referenceUrl,
+                  options: [
+                    { value: '', label: '无' },
+                    ...referenceOptions.map((option) => ({ value: option.url, label: option.label })),
+                    ...(referenceKind === 'file' && referenceUrl
+                      ? [{ value: referenceUrl, label: '本地 · ' + referenceName }]
+                      : []),
+                  ],
+                  onOpen: () => {
+                    if (refreshAlbum.current) refreshAlbum.current()
+                  },
+                  onPick: chooseReference,
+                  boxStyle: { minWidth: 0 },
+                  dark: canvasNight,
+                }),
+              ),
+              h(
+                'label',
+                {
+                  className: 'dshCanvasBtn',
+                  style: { cursor: readOnly ? 'default' : 'pointer', pointerEvents: readOnly ? 'none' : 'auto', margin: 0, padding: '3px 7px', flexShrink: 0 },
+                  title: '选择本地图片作为参考',
+                },
+                h('input', {
+                  type: 'file',
+                  accept: 'image/*',
+                  style: { display: 'none' },
+                  onChange: pickReferenceFile,
+                  disabled: readOnly,
+                }),
+                '本地',
+              ),
+              h('input', {
+                type: 'number',
+                min: 0,
+                max: 100,
+                step: 1,
+                value: referenceOpacity,
+                'aria-label': '参考图不透明度',
+                readOnly: readOnly,
+                title: '参考图不透明度 %',
+                style: Object.assign({}, RES_MP, NUM, { width: 38, minWidth: 0, padding: '3px 3px', textAlign: 'right', boxSizing: 'border-box' }),
+                onChange: (event) => {
+                  const next = Number(event.target.value)
+                  if (Number.isFinite(next)) {
+                    setReferenceOpacity(clamp(next, 0, 100))
+                    setDirty(true)
+                  }
+                },
+              }),
+              h('span', { style: RES_LABEL }, '%'),
+            ),
+
+          )
+        : null
+      if (!readOnly && error) {
         const workflowError = /CreateBoundingBoxes|没有画板|工作流/.test(String(error))
         body = h(
           'div',
@@ -11285,9 +13175,9 @@ window.__ModuleLoader__.load({
           workflowError ? null : h(LaunchComfyButton, { marginTop: 8 }),
         )
       }
-      else if (files === null) body = h('div', { style: EMPTY }, '正在读取工作流…')
-      else if (files.length === 0) body = h('div', { style: EMPTY }, '工作流目录是空的')
-      else if (!hasNode)
+      else if (!readOnly && files === null) body = h('div', { style: EMPTY }, '正在读取工作流…')
+      else if (!readOnly && files.length === 0) body = h('div', { style: EMPTY }, '工作流目录是空的')
+      else if (!readOnly && !hasNode)
         body = h(
           'div',
           { style: EMPTY },
@@ -11300,169 +13190,48 @@ window.__ModuleLoader__.load({
           null,
           h(
             'div',
-            { style: STAGE, className: 'dshComfyDesk' },
+            {
+              className: 'dshComfyDesk',
+              style: { flex: 'none', padding: '10px 12px 8px', borderBottom: '1px solid var(--dsw-alias-border-l2)' },
+            },
             h(
               'div',
-              { style: RES_ROW },
-              ratioOptions.length > 0
-                ? h(
-                    React.Fragment,
-                    null,
-                    h('span', { style: RES_LABEL }, '比例'),
-                    h(
-                      'div',
-                      { style: { flex: 'none', width: 150 } },
-                      h(Dropdown, {
-                        title: '画布比例',
-                        placeholder: '选择比例',
-                        value: ratio || ratioOptions[0] || '',
-                        options: ratioOptions.map((option) => ({ value: option, label: option })),
-                        onPick: (value) => applyResolution(value, megapixels),
-                      }),
-                    ),
-                    h('input', {
-                      type: 'number',
-                      value: megapixels,
-                      min: mpMeta.min,
-                      max: mpMeta.max,
-                      step: mpMeta.step,
-                      style: Object.assign({}, RES_MP, NUM),
-                      title: '百万像素',
-                      onChange: (event) => {
-                        const next = Number(event.target.value)
-                        if (Number.isFinite(next) && next > 0) {
-                          applyResolution(ratio || ratioOptions[0], next)
-                        }
-                      },
-                    }),
-                    h('span', { style: RES_LABEL }, 'MP'),
-                  )
-                : null,
-              h('span', { style: RES_LABEL }, '参考'),
-              h(Dropdown, {
-                title: '参考图（来自 ComfyUI 相册）',
-                placeholder: '选择参考图',
-                value: referenceUrl,
-                options: [
-                  { value: '', label: '无' },
-                  ...referenceOptions.map((option) => ({ value: option.url, label: option.label })),
-                  ...(referenceKind === 'file' && referenceUrl
-                    ? [{ value: referenceUrl, label: '本地 · ' + referenceName }]
-                    : []),
-                ],
-                onOpen: () => {
-                  if (refreshAlbum.current) refreshAlbum.current()
-                },
-                onPick: chooseReference,
-              }),
+              { style: { position: 'relative', minWidth: 0 } },
               h(
-                'label',
-                {
-                  className: 'dshCanvasBtn',
-                  style: { cursor: 'pointer', margin: 0, padding: '3px 8px' },
-                  title: '选择本地图片作为参考',
-                },
-                h('input', {
-                  type: 'file',
-                  accept: 'image/*',
-                  style: { display: 'none' },
-                  onChange: pickReferenceFile,
+                'div',
+                { style: BOARD_WRAP },
+                h(Board, {
+                  width: size.width,
+                  height: size.height,
+                  boxes,
+                  selected,
+                  onSelect: (index) => {
+                    setSelected(index)
+                    if (index !== null) setEditorTab('box')
+                  },
+                  onChange: changeBox,
+                  onRemove: removeBox,
+                  onAddAt: addBoxAt,
+                  editing,
+                  draft,
+                  reference: referenceUrl ? { url: referenceUrl, opacity: referenceOpacity / 100 } : null,
+                  onReferenceError: clearReference,
+                  onEditStart: startEdit,
+                  onDraftChange: setDraft,
+                  onEditCommit: commitEdit,
+                  onEditCancel: cancelEdit,
+                  preview,
+                  readOnly,
+                  rotatable: !readOnly,
                 }),
-                '本地',
               ),
-              h('input', {
-                type: 'number',
-                min: 0,
-                max: 100,
-                step: 5,
-                value: referenceOpacity,
-                style: Object.assign({}, RES_MP, NUM, { width: 42 }),
-                title: '参考图不透明度 %',
-                onChange: (event) => {
-                  const next = Number(event.target.value)
-                  if (Number.isFinite(next)) {
-                    setReferenceOpacity(clamp(next, 0, 100))
-                    setDirty(true)
-                  }
-                },
-              }),
-              h('span', { style: RES_LABEL }, '%'),
-            ),
-            h(
-              'div',
-              { style: Object.assign({}, STAGE_MAIN, { position: 'relative' }) },
-              h('div', { style: BOARD_WRAP }, h(Board, {
-                width: size.width,
-                height: size.height,
-                boxes,
-                selected,
-                onSelect: setSelected,
-                onChange: changeBox,
-                onRemove: removeBox,
-                onAddAt: addBoxAt,
-                editing,
-                draft,
-                reference: referenceUrl ? { url: referenceUrl, opacity: referenceOpacity / 100 } : null,
-                onReferenceError: clearReference,
-                onEditStart: startEdit,
-                onDraftChange: setDraft,
-                onEditCommit: commitEdit,
-                onEditCancel: cancelEdit,
-                preview,
-              })),
-              boxes.length > 0
-                ? h(
-                    'div',
-                    { style: { flex: 'none', display: 'flex', flexDirection: 'column', gap: 6 } },
-                    h(
-                      'div',
-                      { style: BOX_LIST, className: 'dshComfyBoxList' + (clearing ? ' is-clearing' : '') },
-                      ...boxes.map((box, index) =>
-                        h(
-                          'button',
-                          {
-                            key: index,
-                            type: 'button',
-                            className: 'dshCanvasBoxItem',
-                            'data-on': selected === index ? 'true' : 'false',
-                            title: boxLabel(box),
-                            style: {
-                              animationDelay: clearing
-                                ? Math.min(18, Math.floor(200 / Math.max(1, boxes.length))) * index + 'ms'
-                                : undefined,
-                            },
-                            onClick: () => setSelected(index),
-                          },
-                          h('span', { style: BOX_LIST_INDEX }, String(index + 1)),
-                          h('span', { style: BOX_LIST_TEXT }, shortLabel(box, 5)),
-                        ),
-                      ),
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        className: 'dshCanvasBtn',
-                        title: '清空画板上的全部画框',
-                        style: {
-                          width: 96,
-                          minHeight: 24,
-                          padding: '2px 6px',
-                          color: 'var(--dsw-alias-state-error-primary)',
-                        },
-                        onClick: () => setClearOpen(true),
-                      },
-                      '清空',
-                    ),
-                  )
-                : null,
               trackedActive
                 ? h(
                     'div',
-                    { style: RUNNING_FLOAT_SIDEBAR },
+                    { style: RUNNING_FLOAT_SIDEBAR, role: 'status', 'aria-live': 'polite' },
                     h(
                       'div',
-                      { style: RUNNING_BOX },
+                      { style: Object.assign({}, RUNNING_BOX, { padding: '6px 9px 7px 10px', borderRadius: 9, boxShadow: '0 5px 16px rgba(0, 0, 0, 0.22)' }) },
                       h(
                         'div',
                         { style: { display: 'flex', alignItems: 'center', gap: 6 } },
@@ -11478,38 +13247,16 @@ window.__ModuleLoader__.load({
                         }),
                         h(
                           'span',
-                          {
-                            style: {
-                              fontSize: 11,
-                              fontWeight: 600,
-                              color: 'var(--dsw-alias-state-error-primary)',
-                              whiteSpace: 'nowrap',
-                            },
-                          },
+                          { style: { fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-state-error-primary)', whiteSpace: 'nowrap' } },
                           trackedJob.status === 'running' ? '正在生成' : '排队中',
                         ),
-                        h(
-                          'span',
-                          {
-                            style: {
-                              fontSize: 10,
-                              color: 'rgba(255, 107, 107, 0.85)',
-                              fontVariantNumeric: 'tabular-nums',
-                            },
-                          },
-                          trackedElapsed + 's',
-                        ),
+                        h('span', { style: { fontSize: 10, color: 'rgba(255, 107, 107, 0.85)', fontVariantNumeric: 'tabular-nums' } }, trackedElapsed + 's'),
                         h('span', { style: { flex: 1 } }),
                         h(
                           'button',
                           {
                             className: 'dshCanvasBtn',
-                            style: {
-                              flexShrink: 0,
-                              padding: '2px 8px',
-                              color: 'var(--dsw-alias-state-error-primary)',
-                              borderColor: 'rgba(255, 90, 90, 0.5)',
-                            },
+                            style: { flexShrink: 0, padding: '2px 8px', color: 'var(--dsw-alias-state-error-primary)', borderColor: 'rgba(255, 90, 90, 0.5)' },
                             onClick: cancelTrackedJob,
                           },
                           '停止',
@@ -11517,15 +13264,7 @@ window.__ModuleLoader__.load({
                       ),
                       h(
                         'div',
-                        {
-                          style: {
-                            marginTop: 6,
-                            height: 3,
-                            borderRadius: 99,
-                            background: 'var(--dsw-alias-bg-layer-2)',
-                            overflow: 'hidden',
-                          },
-                        },
+                        { style: { marginTop: 5, height: 2, borderRadius: 99, background: 'var(--dsw-alias-bg-layer-2)', overflow: 'hidden' } },
                         h('div', {
                           style: {
                             width: '40%',
@@ -11539,179 +13278,398 @@ window.__ModuleLoader__.load({
                     ),
                   )
                 : null,
+            ),
+            h(
+              'div',
+              { style: Object.assign({}, STAGE_META, { gap: 6, flexWrap: 'wrap', marginTop: 8 }) },
+              h('span', { style: NUM }, size.width + ' × ' + size.height),
+              boxes.length > 0
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dshCanvasBtn',
+                      'aria-expanded': boxListOpen ? 'true' : 'false',
+                      onClick: () => setBoxListOpen(!boxListOpen),
+                    },
+                    '画框 ' + boxes.length + (selected !== null ? ' · #' + (selected + 1) : '') + ' ▾',
+                  )
+                : h('span', null, '0 个框'),
+              h('span', { style: { flex: 1 } }),
               h(
                 'button',
                 {
+                  type: 'button',
                   className: 'dshCanvasBtn',
-                  style: {
-                    position: 'absolute',
-                    right: 8,
-                    bottom: 8,
-                    zIndex: 6,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 4,
-                    width: 84,
-                    height: 26,
-                    padding: 0,
-                    boxSizing: 'border-box',
-                    whiteSpace: 'nowrap',
-                    boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08), 0 3px 10px rgba(0, 0, 0, 0.07)',
-                  },
+                  'aria-pressed': preview ? 'true' : 'false',
                   title: preview ? '退出预览，显示画框' : '隐藏画框，按实际画面预览',
+                  style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, whiteSpace: 'nowrap' },
                   onClick: () => setPreview(!preview),
                 },
                 h(Icon, { name: preview ? 'eye-off' : 'eye', size: 12 }),
                 h('span', null, preview ? '退出预览' : '预览'),
               ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshCanvasBtn',
+                  title: '在放大视图里编辑画框',
+                  disabled: readOnly,
+                  style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, whiteSpace: 'nowrap' },
+                  onClick: () => publishZoom(true),
+                },
+                h(Icon, { name: 'maximize', size: 12 }),
+                h('span', null, '放大'),
+              ),
+              h('button', { type: 'button', className: 'dshCanvasBtn', onClick: addBox, disabled: readOnly }, '加框'),
             ),
+            boxes.length > 0
+              ? h(
+                  'div',
+                  {
+                    style: {
+                      display: 'grid',
+                      gridTemplateRows: boxListOpen ? '1fr' : '0fr',
+                      marginTop: boxListOpen ? 8 : 0,
+                      opacity: boxListOpen ? 1 : 0,
+                      visibility: boxListOpen ? 'visible' : 'hidden',
+                      transition: 'grid-template-rows 220ms cubic-bezier(.23,1,.32,1), opacity 160ms ease, margin-top 220ms cubic-bezier(.23,1,.32,1), visibility 0s linear ' + (boxListOpen ? '0s' : '220ms'),
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { minHeight: 0, overflow: 'hidden', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8, background: 'var(--dsw-alias-bg-base)', boxShadow: '0 2px 10px rgba(0,0,0,.07)' } },
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'center', gap: 6, padding: '5px 8px', borderBottom: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-layer-2)', color: 'var(--dsw-alias-label-primary)', fontSize: 11, fontWeight: 600 } },
+                    h('span', null, '画框 ' + boxes.length),
+                    h('span', { style: { flex: 1 } }),
+                    h('button', { type: 'button', className: 'dshCanvasBtn', style: { color: 'var(--dsw-alias-state-error-primary)', padding: '1px 6px', fontWeight: 500 }, onClick: () => setClearOpen(true), disabled: readOnly }, '清空'),
+                  ),
+                  h(
+                    'div',
+                    { style: { display: 'flex', flexDirection: 'column', gap: 2, maxHeight: 142, overflowY: 'auto', padding: 4, background: 'var(--dsw-alias-bg-base)' } },
+                    ...boxes.map((box, index) =>
+                      h(
+                        'button',
+                        {
+                          key: index,
+                          type: 'button',
+                          className: 'dshCanvasBoxItem',
+                          'data-on': selected === index ? 'true' : 'false',
+                          title: boxLabel(box),
+                          style: {
+                            animationDelay: clearing ? Math.min(18, Math.floor(200 / Math.max(1, boxes.length))) * index + 'ms' : undefined,
+                          },
+                          onClick: () => {
+                            setSelected(index)
+                            setEditorTab('box')
+                          },
+                        },
+                        h('span', { style: Object.assign({}, BOX_LIST_INDEX, { opacity: 1, minWidth: 11, color: 'var(--dsw-alias-label-secondary)', fontWeight: 600 }) }, String(index + 1)),
+                        h('span', { style: BOX_LIST_TEXT }, shortLabel(box, 6)),
+                        h('span', { style: { marginLeft: 'auto', flex: 'none', padding: '1px 6px', borderRadius: 999, border: '1px solid var(--dsw-alias-border-l1)', background: 'var(--dsw-alias-bg-layer-1)', color: 'var(--dsw-alias-label-secondary)', fontSize: 10, lineHeight: 1.35 } }, boxKind(box)),
+                      ),
+                    ),
+                  ),
+                  ),
+                )
+              : null,
+            h(
+              'p',
+              { style: { margin: '7px 0 0', color: 'var(--dsw-alias-label-secondary)', fontSize: 10, lineHeight: 1.45, opacity: 0.82 } },
+              '双击空白加框 · 单击画框编辑',
+            ),
+          ),
+          h(
+            'section',
+            { style: { flex: 'none', display: 'flex', flexDirection: 'column', minWidth: 0 } },
             h(
               'div',
-              { style: STAGE_META },
-              h('span', { style: NUM }, size.width + ' × ' + size.height),
-              h('span', null, boxes.length + ' 个框'),
+              { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '9px 12px 0', minWidth: 0 } },
+              h(
+                'div',
+                { role: 'tablist', 'aria-label': '编辑对象', className: 'dshCanvasSeg dshCanvasSegEditor', style: { display: 'inline-grid', gridAutoFlow: 'column', gridAutoColumns: '1fr', alignItems: 'center', padding: 2, gap: 2, borderRadius: 9, background: 'var(--dsw-alias-bg-layer-2)', flex: 'none' } },
+                h('span', { className: 'dshCanvasSegThumb', 'aria-hidden': true }),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'tab',
+                    'aria-selected': editorTab === 'summary' ? 'true' : 'false',
+                    style: {
+                      height: 26,
+                      border: 0,
+                      borderRadius: 7,
+                      padding: '0 11px',
+                      background: 'transparent',
+                      color: editorTab === 'summary' ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+                      fontWeight: editorTab === 'summary' ? 650 : 400,
+                      font: 'inherit',
+                      fontSize: 11,
+                      whiteSpace: 'nowrap',
+                    },
+                    onClick: () => setEditorTab('summary'),
+                  },
+                  '整图',
+                ),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    role: 'tab',
+                    'aria-selected': editorTab === 'box' ? 'true' : 'false',
+                    style: {
+                      height: 26,
+                      border: 0,
+                      borderRadius: 7,
+                      padding: '0 11px',
+                      background: 'transparent',
+                      color: editorTab === 'box' ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+                      fontWeight: editorTab === 'box' ? 650 : 400,
+                      font: 'inherit',
+                      fontSize: 11,
+                      whiteSpace: 'nowrap',
+                    },
+                    onClick: () => setEditorTab('box'),
+                  },
+                  '画框 ' + boxes.length,
+                ),
+              ),
               h('span', { style: { flex: 1 } }),
               h(
                 'button',
                 {
+                  type: 'button',
                   className: 'dshCanvasBtn',
-                  style: { display: 'inline-flex', alignItems: 'center', gap: 5 },
-                  title: '在放大视图里编辑画框',
-                  onClick: () => publishZoom(true),
+                  disabled: readOnly || !hasNode || boxes.length === 0,
+                  title: confirmSend ? '再点一次确认发送' : '把当前画板作为草稿交给 agent',
+                  style: { borderColor: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent)', color: 'var(--dsw-alias-state-business-primary)', fontWeight: 600, flexShrink: 0, opacity: readOnly || boxes.length === 0 ? 0.45 : 1 },
+                  onClick: sendToAgent,
                 },
-                h(Icon, { name: 'maximize', size: 12 }),
-                '放大',
+                confirmSend ? '确认发送？' : '发给 agent',
               ),
-              h('button', { className: 'dshCanvasBtn', onClick: addBox }, '加框'),
             ),
-            h(
-              'div',
-              {
-                style: {
-                  marginTop: 8,
-                  fontSize: 10,
-                  lineHeight: 1.5,
-                  color: 'var(--dsw-alias-label-secondary)',
-                  opacity: 0.7,
-                },
-              },
-              '双击画布空白加框；点「放大」进入大视图，可拖动调整、双击编辑、换参考图与比例。',
-            ),
-          ),
-          h(
-            'div',
-            {
-              style: {
-                flex: 'none',
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: 8,
-                padding: '0 14px 12px',
-                borderBottom: '1px solid var(--dsw-alias-border-l2)',
-              },
-            },
-            h(
-              'div',
-              null,
-              h(
-                'label',
-                { style: FIELD_LABEL },
-                '整图描述',
-                String(summary || '').trim()
-                  ? null
-                  : h(
-                      'span',
-                      { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 6 } },
-                      '必填',
+            h('div', { key: editorTab, style: { display: 'flex', flexDirection: 'column', animation: 'dshCanvasPanelIn 180ms cubic-bezier(.23,1,.32,1) both' } },
+            editorTab === 'summary'
+              ? h(
+                  React.Fragment,
+                  null,
+                  h(
+                    'div',
+                    { style: { padding: '8px 12px 0' } },
+                    h(
+                      'label',
+                      { style: Object.assign({}, FIELD_LABEL, { marginBottom: 4 }) },
+                      '整图描述',
+                      String(summary || '').trim()
+                        ? null
+                        : h('span', { style: { color: 'var(--dsw-alias-state-error-primary)', marginLeft: 6 } }, '必填'),
                     ),
-              ),
-              h('textarea', {
-                value: summary,
-                style: Object.assign({}, SUMMARY_AREA, {
-                  borderColor: String(summary || '').trim()
-                    ? 'var(--dsw-alias-border-l2)'
-                    : 'var(--dsw-alias-state-error-primary)',
-                }),
-                placeholder: '整张图讲什么',
-                onChange: (event) => {
-                  setSummary(event.target.value)
-                  setDirty(true)
-                },
-              }),
-            ),
-            h(
-              'div',
-              null,
-              h('label', { style: FIELD_LABEL }, '负面提示词'),
-              h('textarea', {
-                value: negative,
-                style: SUMMARY_AREA,
-                placeholder: '留空则沿用模板',
-                onChange: (event) => {
-                  setNegative(event.target.value)
-                  setDirty(true)
-                },
-              }),
+                    h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: 5, margin: '0 0 5px', minWidth: 0 } },
+                      h(
+                        'button',
+                        {
+                          type: 'button',
+                          disabled: readOnly,
+                          title: mossPresetApplied
+                            ? '固定词生效中：点击停用（预设内容保留）'
+                            : activeMossPreset
+                              ? mossPresetHasText
+                                ? '点击钉住：生成时把固定词追加到末尾'
+                                : '当前预设内容为空：点击打开管理并填写'
+                              : '先新建一套固定提示词预设',
+                          onClick: () => {
+                            if (!activeMossPreset || !mossPresetHasText) { setPresetDialogOpen(true); return }
+                            setMossPresetEnabled(!(mossPresetEnabled !== false))
+                          },
+                          style: {
+                            display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none', height: 24, padding: '0 8px',
+                            borderRadius: 999, borderWidth: 1, borderStyle: mossPresetApplied ? 'solid' : 'dashed',
+                            borderColor: mossPresetApplied ? '#f59e0b' : 'var(--dsw-alias-border-l2)',
+                            background: mossPresetApplied ? 'rgba(245, 158, 11, 0.14)' : 'transparent',
+                            color: mossPresetApplied ? '#f59e0b' : 'var(--dsw-alias-label-secondary)',
+                            fontSize: 10, fontWeight: 600, fontFamily: 'inherit', cursor: readOnly ? 'default' : 'pointer',
+                          },
+                        },
+                        h(Icon, { name: 'pin', size: 10 }),
+                        mossPresetApplied ? '已钉住' : '钉住',
+                      ),
+                      h(
+                        'button',
+                        {
+                          type: 'button', disabled: readOnly, onClick: () => setPresetDialogOpen(true),
+                          style: { flex: 'none', height: 24, padding: '0 8px', borderRadius: 7, border: '1px solid var(--dsw-alias-border-l2)', background: 'var(--dsw-alias-bg-base)', color: 'var(--dsw-alias-label-secondary)', fontSize: 10, fontFamily: 'inherit', cursor: readOnly ? 'default' : 'pointer' },
+                        },
+                        '管理预设',
+                      ),
+                      h('span', { style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, activeMossPreset ? activeMossPreset.name : mossPresets.length > 0 ? '未选择预设' : '还没有预设'),
+                    ),
+                    h('textarea', {
+                      value: summary,
+                      rows: 3,
+                      readOnly: readOnly,
+                      style: Object.assign({}, SUMMARY_AREA, { width: '100%', boxSizing: 'border-box', minHeight: 86, borderColor: String(summary || '').trim() ? 'var(--dsw-alias-border-l2)' : 'var(--dsw-alias-state-error-primary)' }),
+                      placeholder: '整张图讲什么',
+                      onChange: (event) => {
+                        setSummary(event.target.value)
+                        setDirty(true)
+                      },
+                    }),
+                    h('div', { style: { marginTop: 4, color: 'var(--dsw-alias-label-secondary)', fontSize: 10, lineHeight: 1.4 } }, '所有画框共享的整图氛围与场景说明。'),
+                  ),
+                  h(
+                    'div',
+                    { style: { margin: '8px 12px 12px', overflow: 'hidden', border: '1px solid var(--dsw-alias-border-l2)', borderRadius: 8, background: 'var(--dsw-alias-bg-layer-1)' } },
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        'aria-expanded': negativeOpen ? 'true' : 'false',
+                        style: { width: '100%', boxSizing: 'border-box', display: 'flex', alignItems: 'center', gap: 5, height: 34, padding: '0 9px', border: 0, background: 'transparent', color: 'var(--dsw-alias-label-secondary)', font: 'inherit', fontSize: 11, cursor: 'pointer', textAlign: 'left' },
+                        onClick: () => setNegativeOpen(!negativeOpen),
+                      },
+                      h(Icon, { name: 'list', size: 12 }),
+                      '负面提示词',
+                      h('span', { style: { marginLeft: 'auto', fontSize: 10, opacity: 0.85 } }, String(negative || '').trim() ? '已填写' : '默认留空'),
+                      h('span', { style: { marginLeft: 4 } }, negativeOpen ? '▴' : '▾'),
+                    ),
+                    h(
+                      'div',
+                      {
+                        style: {
+                          display: 'grid',
+                          gridTemplateRows: negativeOpen ? '1fr' : '0fr',
+                          opacity: negativeOpen ? 1 : 0,
+                          visibility: negativeOpen ? 'visible' : 'hidden',
+                          transition: 'grid-template-rows 220ms cubic-bezier(.23,1,.32,1), opacity 160ms ease, visibility 0s linear ' + (negativeOpen ? '0s' : '220ms'),
+                        },
+                      },
+                      h(
+                        'div',
+                        { style: { minHeight: 0, overflow: 'hidden' } },
+                        h('textarea', {
+                          value: negative,
+                          rows: 3,
+                          readOnly: readOnly,
+                          style: Object.assign({}, SUMMARY_AREA, { display: 'block', width: '100%', boxSizing: 'border-box', minHeight: 76, border: 0, borderTop: '1px solid var(--dsw-alias-border-l2)', borderRadius: 0 }),
+                          placeholder: '留空则沿用模板',
+                          onChange: (event) => {
+                            setNegative(event.target.value)
+                            setDirty(true)
+                          },
+                        }),
+                      ),
+                    ),
+                  ),
+                )
+              : selected !== null && boxes[selected]
+                ? h(Inspector, {
+                    box: boxes[selected],
+                    index: selected,
+                    onChange: (patch) => changeBox(selected, patch),
+                    onRemove: () => removeBox(selected),
+                    readOnly: readOnly,
+                  })
+                : h('div', { style: Object.assign({}, EMPTY, { margin: 12 }) }, '在画布或「画框」列表里选择一个框，再编辑它的描述与位置。'),
             ),
           ),
-          selected !== null && boxes[selected]
-            ? h(Inspector, {
-                box: boxes[selected],
-                index: selected,
-                onChange: (patch) => changeBox(selected, patch),
-                onRemove: () => removeBox(selected),
-              })
-            : h('div', { style: EMPTY }, '点选画布里的框来编辑'),
         )
 
+      const tabButton = (active) => ({
+        height: 26,
+        border: 0,
+        borderRadius: 7,
+        padding: '0 11px',
+        background: active ? 'var(--dsw-alias-bg-base)' : 'transparent',
+        color: active ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+        fontWeight: active ? 650 : 400,
+        font: 'inherit',
+        fontSize: 11,
+        whiteSpace: 'nowrap',
+      })
+      const moreItem = (label, onClick, disabled, title, danger) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            role: 'menuitem',
+            disabled: Boolean(disabled),
+            title,
+            onClick,
+            style: {
+              width: '100%',
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              padding: '7px 8px',
+              border: 0,
+              borderRadius: 6,
+              textAlign: 'left',
+              background: 'transparent',
+              color: danger ? 'var(--dsw-alias-state-error-primary)' : 'var(--dsw-alias-label-primary)',
+              font: 'inherit',
+              fontSize: 11,
+              cursor: disabled ? 'default' : 'pointer',
+              opacity: disabled ? 0.45 : 1,
+            },
+          },
+          label,
+        )
       return h(
         'div',
         {
-          style: SHELL,
+          style: Object.assign({}, SHELL, { position: 'relative', containerType: 'inline-size', overflowY: 'auto', overscrollBehavior: 'contain' }),
           className: canvasNight ? 'dshComfySurface-dark' : 'dshComfySurface-light',
         },
         h(Styles),
+        h('style', null, CANVAS_SEG_CSS + CANVAS_WIDE_CSS),
         h(
           'div',
-          { style: HEAD, className: 'dshComfyCanvasHead' },
+          { style: Object.assign({}, HEAD, { gap: 6, padding: '10px 12px', flexWrap: 'nowrap' }), className: 'dshComfyCanvasHead' },
           h(
             'div',
-            { style: { flex: '0 1 150px', minWidth: 84 } },
+            { className: 'dshComfyWorkflowBox', style: { flex: '1 1 60px', minWidth: 0 } },
             h(Dropdown, {
               title: '选择工作流',
+            disabled: readOnly,
               placeholder: files && files.length > 0 ? '选择工作流' : '无工作流',
               value: file || '',
-              options: (files || []).map((item) => ({ value: item.name, label: item.name })),
+              options: workflowChoices,
               onPick: (value) => setFile(value),
               dark: canvasNight,
               menuMinWidth: 260,
+              boxStyle: { minWidth: 0 },
             }),
           ),
-          // Everything after this spacer sits flush right; the file picker keeps
-          // the left edge.
-          h('span', { style: { flex: 1 } }),
-          status || dirty || lastRemoved
-            ? h('span', { style: STATUS_TEXT, title: status || '未发送' }, status || '未发送')
-            : null,
-          lastRemoved
-            ? h('button', { className: 'dshCanvasBtn', title: '撤销删除', onClick: undoRemove }, '撤销')
-            : null,
+          specsBar,
           h(
             'button',
             {
               className: 'dshCanvasBtn',
-              'data-tone': confirmReset ? 'danger' : undefined,
-              onClick: requestReset,
-              disabled: files === null || files.length === 0,
+              type: 'button',
+              onClick: () => { setMoreOpen(false); toggleMirror() },
+              disabled: !mirrorSnapshot || (!mirrorOn && !hasNode),
+              title: mirrorSnapshot
+                ? '镜像显示 Image 工作台当前画板（只读）；解除后恢复侧栏自己的画板'
+                : '先打开 Image 工作台，再开启镜像',
+              'aria-pressed': mirrorOn ? 'true' : 'false',
+              style: Object.assign({ flexShrink: 0 }, mirrorOn ? { borderColor: 'var(--dsw-alias-state-business-primary)', color: 'var(--dsw-alias-state-business-primary)', background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent)', fontWeight: 600 } : null),
             },
-            confirmReset ? '确认重置？' : '重置',
+            mirrorOn ? '解除镜像' : '镜像',
           ),
+          lastRemoved && !readOnly
+            ? h('button', { type: 'button', className: 'dshCanvasBtn', title: '撤销删除', onClick: undoRemove }, '撤销')
+            : null,
           h(
             'button',
             {
               className: 'dshCanvasBtn dshComfyGenBlue',
-              disabled: !hasNode || submitting,
+              type: 'button',
+              disabled: readOnly || !hasNode || submitting || trackedActive,
               title: '不经过 agent，直接把当前版式提交给 ComfyUI',
               style: {
                 background: 'var(--dsw-alias-state-business-primary)',
@@ -11719,73 +13677,101 @@ window.__ModuleLoader__.load({
                 color: 'var(--dshcomfy-on-brand, #ffffff)',
                 fontWeight: 600,
                 flexShrink: 0,
-                opacity: !hasNode ? 0.45 : 1,
+                opacity: readOnly || !hasNode ? 0.45 : 1,
               },
               onClick: quickGenerate,
             },
-            submitting ? '提交中…' : '快速生成',
+            submitting ? '提交中…' : trackedActive ? '生成中…' : '快速生成',
           ),
           h(
-            'button',
-            {
-              className: 'dshCanvasBtn',
-              disabled: !hasNode,
-              title: confirmSend ? '再点一次确认发送' : '把当前画板作为草稿交给 agent',
-              style: {
-                borderColor: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent)',
-                color: 'var(--dsw-alias-state-business-primary)',
-                fontWeight: 600,
-                flexShrink: 0,
-                opacity: !hasNode ? 0.45 : 1,
+            'div',
+            { style: { position: 'relative', flex: 'none' }, 'data-dsh-canvas-more': '' },
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dshCanvasBtn',
+                'aria-haspopup': 'menu',
+                'aria-expanded': moreOpen ? 'true' : 'false',
+                title: '更多画板操作',
+                disabled: readOnly,
+                onClick: () => setMoreOpen(!moreOpen),
               },
-              onClick: sendToAgent,
-            },
-            confirmSend ? '确认发送？' : '发给 agent',
-          ),
-          h(
-            'button',
-            {
-              className: 'dshCanvasBtn',
-              title: '生成设置：模型 / LoRA / 采样',
-              style: {
-                display: 'inline-flex',
-                alignItems: 'center',
-                gap: 4,
-                flexShrink: 0,
-                whiteSpace: 'nowrap',
-              },
-              onClick: () => setModelPanel(true),
-            },
-            h(Icon, { name: 'sliders-horizontal', size: 12 }),
-            h('span', null, '模型'),
-          ),
-          h(
-            'button',
-            {
-              className: 'dshCanvasBtn',
-              style: {
-                display: 'inline-flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                // Height comes from align-self: stretch in the header rule. padding
-                // must be cleared here: the class supplies 4px 11px, which would
-                // leave a 1px content box inside a 25px button and push the icon
-                // out of centre.
-                width: 25,
-                padding: 0,
-                boxSizing: 'border-box',
-              },
-              title:
-                canvasSurfaceTheme.mode === 'auto'
-                  ? '跟随 DSH 主题（点击改为手动）'
-                  : '当前手动：' + (canvasNight ? '深色' : '浅色') + '（点击继续切换）',
-              'aria-label': '切换深浅主题',
-              onClick: canvasSurfaceTheme.cycle,
-            },
-            h(ThemeIcon, { night: canvasNight }),
+              '更多',
+            ),
+            h(
+                  'div',
+                  {
+                    role: 'menu',
+                    'aria-hidden': moreOpen ? 'false' : 'true',
+                    style: {
+                      opacity: moreOpen ? 1 : 0,
+                      visibility: moreOpen ? 'visible' : 'hidden',
+                      pointerEvents: moreOpen ? 'auto' : 'none',
+                      transform: moreOpen ? 'none' : 'translateY(-4px) scale(.97)',
+                      transformOrigin: 'center top',
+                      transition: 'opacity 160ms ease, transform 160ms cubic-bezier(.23,1,.32,1), visibility 0s linear ' + (moreOpen ? '0s' : '160ms'),
+                      position: 'absolute',
+                      right: 0,
+                      top: 'calc(100% + 6px)',
+                      zIndex: 90,
+                      width: 210,
+                      padding: 5,
+                      border: '1px solid var(--dsw-alias-border-l2)',
+                      borderRadius: 10,
+                      background: 'var(--dsw-alias-bg-base)',
+                      boxShadow: '0 8px 24px rgba(0, 0, 0, 0.18)',
+                    },
+                  },
+                  h('div', { style: { padding: '5px 8px 3px', color: 'var(--dsw-alias-label-secondary)', fontSize: 10 } }, '画板操作'),
+                  moreItem(confirmSend ? '确认发送给 agent' : '发给 agent', () => {
+                    const wasConfirm = confirmSend
+                    if (boxes.length === 0) { setMoreOpen(false); sendToAgent(); return }
+                    sendToAgent()
+                    if (wasConfirm) setMoreOpen(false)
+                  }, false, '把当前画板作为草稿交给 agent'),
+                  moreItem('生成设置', () => { setMoreOpen(false); setModelPanel(true) }, false, '模型 / LoRA / 采样'),
+                  moreItem(confirmReset ? '确认重置？' : '重置画板', () => {
+                    const wasConfirm = confirmReset
+                    requestReset()
+                    if (wasConfirm) setMoreOpen(false)
+                  }, files === null || files.length === 0, '重置为空白画板'),
+                  moreItem('清空画框', () => { setMoreOpen(false); setClearOpen(true) }, boxes.length === 0, '清空画板上的全部画框', true),
+                  h('div', { style: { height: 1, margin: '4px 5px', background: 'var(--dsw-alias-border-l2)' } }),
+                  moreItem('切换主题', () => { setMoreOpen(false); canvasSurfaceTheme.cycle() }, false, '切换深浅主题'),
+                )
           ),
         ),
         body,
+        status && !readOnly
+          ? h(
+              'div',
+              {
+                role: 'status',
+                style: {
+                  position: 'absolute',
+                  left: '50%',
+                  bottom: 12,
+                  zIndex: 95,
+                  maxWidth: 'calc(100% - 24px)',
+                  padding: '7px 11px',
+                  borderRadius: 999,
+                  background: '#1f2937',
+                  color: '#f8fafc',
+                  boxShadow: '0 8px 24px rgba(0,0,0,.24)',
+                  fontSize: 11,
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                  pointerEvents: 'none',
+                  opacity: toastVisible ? 1 : 0,
+                  transform: toastVisible ? 'translate(-50%, 0)' : 'translate(-50%, 8px)',
+                  transition: 'opacity .18s ease, transform .2s cubic-bezier(.23,1,.32,1)',
+                },
+              },
+              status,
+            )
+          : null,
         h(ModelSettingsDialog, {
           open: modelPanel,
           models: canvasModels,
@@ -11793,6 +13779,21 @@ window.__ModuleLoader__.load({
           onClose: () => setModelPanel(false),
           night: canvasNight,
           referenceMeta,
+        }),
+        h(MossPromptPresetDialog, {
+          open: presetDialogOpen,
+          presets: mossPresets,
+          activeId: mossPresetActiveId,
+          enabled: mossPresetEnabled !== false,
+          samplePrompt: summary,
+          sampleNegative: negative,
+          onClose: () => setPresetDialogOpen(false),
+          onSave: (next) => {
+            setMossPromptPresets(next.presets)
+            setMossPresetActiveId(next.activeId)
+            setMossPresetEnabled(next.enabled)
+            setPresetDialogOpen(false)
+          },
         }),
         h(ConfirmDialog, {
           open: clearOpen,
@@ -11803,6 +13804,7 @@ window.__ModuleLoader__.load({
           onClose: () => setClearOpen(false),
         }),
       )
+      }
     }
 
     function CanvasTitle() {
@@ -11907,6 +13909,18 @@ window.__ModuleLoader__.load({
       color: 'var(--dsw-alias-label-secondary)',
       wordBreak: 'break-word',
     }
+    // The online API panel reuses the canvas workspace skeleton (toolbar, dotted
+    // desk, sheet, resizable side panel) so the two views read as one workbench.
+    // Derive from the WORKSPACE_* constants instead of copying the numbers.
+    const ONLINE_SHELL = Object.assign({}, WORKSPACE_SHELL)
+    const ONLINE_TOOLBAR = Object.assign({}, WORKSPACE_TOOLBAR)
+    const ONLINE_BODY = Object.assign({}, WORKSPACE_BODY)
+    const ONLINE_STAGE = Object.assign({}, WORKSPACE_STAGE)
+    const ONLINE_SIDE = Object.assign({}, WORKSPACE_SIDE)
+    const ONLINE_AREA = Object.assign({}, WORKSPACE_AREA)
+    const ONLINE_FIELD = Object.assign({}, WORKSPACE_FIELD)
+    const ONLINE_AREA_INPUT = Object.assign({}, WORKSPACE_AREA_INPUT)
+    const ONLINE_LABEL = Object.assign({}, WORKSPACE_LABEL)
 
     /**
      * Full-screen canvas workspace opened from the left sidebar entry.
@@ -11948,7 +13962,8 @@ window.__ModuleLoader__.load({
         // their animations were pointing at names the document did not have: the
         // progress ring stood still and dropdowns opened without the fade.
         '@keyframes dshComfySpin{to{transform:rotate(360deg)}}' +
-        '@keyframes dshComfyDropIn{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:translateY(0)}}' +
+        '@keyframes dshComfyDropIn{from{opacity:0;transform:translateY(-4px) scale(.97)}to{opacity:1;transform:none}}' +
+        '@keyframes dshComfyDropOut{from{opacity:1;transform:none}to{opacity:0;transform:translateY(-3px) scale(.98)}}' +
         '@keyframes dshComfyOverlayIn{from{opacity:0}to{opacity:1}}' +
         '@keyframes dshComfyOverlayOut{from{opacity:1}to{opacity:0}}' +
         // Ring rotation as a paint-only animation: stroke-dashoffset carries the
@@ -12024,6 +14039,19 @@ window.__ModuleLoader__.load({
         '.dshComfySurface-dark .dshComfyDesk{background-image:radial-gradient(circle,rgba(255,255,255,.1) 1px,transparent 1.2px)}' +
         '.dshCanvasBoard{background-color:#ffffff;background-image:linear-gradient(rgba(0,0,0,.035) 1px,transparent 1px),linear-gradient(90deg,rgba(0,0,0,.035) 1px,transparent 1px);background-size:6.25% 6.25%;border-radius:6px;box-shadow:0 1px 2px rgba(0,0,0,.05),0 12px 32px rgba(0,0,0,.08)}' +
         '.dshComfySurface-dark .dshCanvasBoard{background-color:var(--dsw-alias-bg-layer-2);background-image:none}' +
+        // The online API stage mounts this sheet (not Styles or AlbumStyles), so the
+        // toolbar row heights and dropdown triggers have to live here too. The sheet
+        // itself draws nothing: the picture sits straight on the dotted desk, so the
+        // stage reads as desk + picture instead of desk + panel + picture.
+        '.dshComfySheet{background:transparent;border:0;box-shadow:none;overflow:hidden}' +
+        '.dshComfyWorkbenchBar>button,.dshComfyWorkbenchBar>a,.dshComfyWorkbenchBar>div,.dshComfyWorkbenchBar>input{align-self:stretch}' +
+        '.dshComfyWorkbenchBar .dshCanvasPicker{height:30px;font-size:11px;box-sizing:border-box}' +
+        // Dialog close chip: a fixed 24px circle. The box is pinned with !important
+        // so a stylesheet injected by the host cannot turn it into a pill with its
+        // own padding, border or minimum size.
+        '.dshComfyDialogClose{appearance:none;display:inline-flex!important;align-items:center;justify-content:center;flex:none!important;width:24px!important;height:24px!important;min-width:24px!important;min-height:24px!important;max-width:24px!important;max-height:24px!important;padding:0!important;border:0!important;border-radius:50%!important;box-sizing:border-box!important;line-height:1;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);cursor:pointer;transition:background 160ms ease,color 160ms ease}' +
+        '.dshComfyDialogClose:hover{background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary)}' +
+        '.dshComfyDialogClose:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}' +
         // Toolbar: ghost buttons for secondary actions, hairline separators between
         // groups. Only the generate action stays a solid button.
         '.dshCanvasGhost{appearance:none;flex:none;display:inline-flex;align-items:center;gap:4px;height:30px;padding:0 10px;border:1px solid transparent;border-radius:7px;background:transparent;color:var(--dsw-alias-label-secondary);font:inherit;font-size:11px;line-height:1.5;cursor:pointer;white-space:nowrap;transition:background 160ms ease,color 160ms ease}' +
@@ -12043,6 +14071,22 @@ window.__ModuleLoader__.load({
         '.dshComfyCollapseInner{overflow:hidden;min-height:0;padding:2px 2px 0;margin:-2px -2px 0}' +
         '@keyframes dshComfyCollapseIn{from{grid-template-rows:0fr;opacity:0}to{grid-template-rows:1fr;opacity:1}}' +
         '@keyframes dshComfyCollapseOut{from{grid-template-rows:1fr;opacity:1}to{grid-template-rows:0fr;opacity:0}}' +
+        // Workbench side-panel sections: one calm disclosure header per module.
+        // Grid rows + opacity transition (not keyframes) so rapid toggles retarget
+        // from the current frame instead of restarting from zero.
+        '.dshComfyWorkspaceSection{min-width:0}' +
+        '.dshComfyWorkspaceSectionHead{display:flex;align-items:center;gap:6px;min-width:0}' +
+        '.dshComfyWorkspaceSectionToggle{appearance:none;flex:1;min-width:0;min-height:28px;display:inline-flex;align-items:center;gap:5px;padding:4px 6px;margin:-4px -6px;border:0;border-radius:7px;background:transparent;color:var(--dsw-alias-label-primary);font:inherit;font-size:11px;font-weight:600;line-height:1.4;text-align:left;cursor:pointer;transition:background-color 140ms ease,color 140ms ease}' +
+        '.dshComfyWorkspaceSectionToggle:hover{background:color-mix(in srgb,var(--dsw-alias-label-primary) 6%,transparent)}' +
+        '.dshComfyWorkspaceSectionToggle:active{background:color-mix(in srgb,var(--dsw-alias-label-primary) 10%,transparent)}' +
+        '.dshComfyWorkspaceSectionToggle:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}' +
+        '.dshComfyWorkspaceChevron{display:inline-flex;align-items:center;justify-content:center;width:14px;height:14px;flex:none;color:var(--dsw-alias-label-secondary);transform:rotate(-90deg);transition:transform 190ms cubic-bezier(.23,1,.32,1),color 140ms ease}' +
+        '.dshComfyWorkspaceSection.is-open>.dshComfyWorkspaceSectionHead .dshComfyWorkspaceChevron{transform:rotate(0deg);color:var(--dsw-alias-label-primary)}' +
+        '.dshComfyWorkspaceSectionBadge{font-size:10px;font-weight:500;color:var(--dsw-alias-label-secondary);white-space:nowrap}' +
+        '.dshComfyWorkspaceFold{display:grid;grid-template-rows:0fr;opacity:0;visibility:hidden;pointer-events:none;transition:grid-template-rows 230ms cubic-bezier(.23,1,.32,1),opacity 160ms cubic-bezier(.23,1,.32,1),visibility 0s linear 230ms}' +
+        '.dshComfyWorkspaceFold.is-open{grid-template-rows:1fr;opacity:1;visibility:visible;pointer-events:auto;transition:grid-template-rows 230ms cubic-bezier(.23,1,.32,1),opacity 180ms cubic-bezier(.23,1,.32,1),visibility 0s linear 0s}' +
+        '.dshComfyWorkspaceFoldInner{overflow:hidden;min-height:0}' +
+        '@media (prefers-reduced-motion:reduce){.dshComfyWorkspaceFold,.dshComfyWorkspaceFold.is-open{transition:none}.dshComfyWorkspaceChevron,.dshComfyWorkspaceSection.is-open>.dshComfyWorkspaceSectionHead .dshComfyWorkspaceChevron{transition:none}}' +
         // Workbench home: mode cards on the dotted desk. Hover lifts the card,
         // tints the border, wakes the icon block and slides an arrow in.
         '.dshComfyModeGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px}' +
@@ -12063,9 +14107,13 @@ window.__ModuleLoader__.load({
         // Confirm dialog: backdrop fades, panel rises in and sinks out. It stays
         // mounted through the exit so the closing frame is not skipped.
         '.dshComfyConfirmBackdrop{animation:dshComfyBackdropIn .16s ease both}' +
-        '.dshComfyConfirmBackdrop.is-closing{animation:dshComfyBackdropOut .16s ease both}' +
-        '.dshComfyConfirmPanel{animation:dshComfyConfirmIn .22s cubic-bezier(.22,1,.36,1) both}' +
-        '.dshComfyConfirmPanel.is-closing{animation:dshComfyConfirmOut .15s ease-in both}' +
+        '.dshComfyConfirmBackdrop.is-closing{animation:dshComfyBackdropOut .16s cubic-bezier(.23,1,.32,1) both}' +
+        '.dshComfyConfirmPanel{animation:dshComfyConfirmIn .22s cubic-bezier(.23,1,.32,1) both}' +
+        '.dshComfyConfirmPanel.is-closing{animation:dshComfyConfirmOut .16s cubic-bezier(.23,1,.32,1) both}' +
+        '.dshComfyModalBackdrop{animation:dshComfyBackdropIn .16s ease-out both}' +
+        '.dshComfyModalBackdrop.is-closing{animation:dshComfyBackdropOut .16s cubic-bezier(.23,1,.32,1) both}' +
+        '.dshComfyModalPanel{animation:dshComfyConfirmIn .22s cubic-bezier(.23,1,.32,1) both}' +
+        '.dshComfyModalPanel.is-closing{animation:dshComfyConfirmOut .16s cubic-bezier(.23,1,.32,1) both}' +
         '@keyframes dshComfyBackdropIn{from{opacity:0}to{opacity:1}}' +
         '@keyframes dshComfyBackdropOut{from{opacity:1}to{opacity:0}}' +
         '@keyframes dshComfyConfirmIn{from{opacity:0;transform:translateY(10px) scale(.95)}to{opacity:1;transform:none}}' +
@@ -12077,7 +14125,7 @@ window.__ModuleLoader__.load({
         '.dshComfyBoxEmpty{animation:dshComfyFadeIn .24s ease both}' +
         '.dshComfyStatusPill{animation:dshComfyStatusIn .26s cubic-bezier(.22,1,.36,1) both}' +
         '@keyframes dshComfyStatusIn{from{opacity:0;transform:translate(-50%,8px)}to{opacity:1;transform:translate(-50%,0)}}' +
-        '@media (prefers-reduced-motion:reduce){.dshComfyConfirmBackdrop,.dshComfyConfirmPanel,.dshComfyBoxList.is-clearing .dshComfyBoxRow,.dshComfyBoxEmpty,.dshComfyStatusPill,.dshComfyCollapse{animation:none}}' +
+        '@media (prefers-reduced-motion:reduce){.dshComfyConfirmBackdrop,.dshComfyConfirmPanel,.dshComfyModalBackdrop,.dshComfyModalPanel,.dshComfyBoxList.is-clearing .dshComfyBoxRow,.dshComfyBoxEmpty,.dshComfyStatusPill,.dshComfyCollapse{animation:none}}' +
         '@keyframes dshComfyRowIn{from{opacity:0;max-height:0;transform:translateY(-6px)}to{opacity:1;max-height:28px;transform:none}}' +
         '@keyframes dshComfyRowPull{from{transform:translateY(30px)}to{transform:none}}' +
         '@keyframes dshComfyRowGhost{from{opacity:1;transform:none}to{opacity:0;transform:translateY(-8px)}}' +
@@ -12087,6 +14135,9 @@ window.__ModuleLoader__.load({
         SETTINGS_CSS +
         ALBUM_CSS +
         '.dshComfySurface-dark :focus-visible,.dshComfySurface-light :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:1px}' +
+        // Textareas fill the folding section width; an outside outline is clipped
+        // by its overflow:hidden ancestor. Keep the same focus cue inside the box.
+        '.dshComfySurface-dark textarea:focus-visible,.dshComfySurface-light textarea:focus-visible{outline:none!important;outline-offset:0;box-shadow:inset 0 0 0 1px var(--dsw-alias-state-business-primary)}' +
         SURFACE_DARK_CSS +
         SURFACE_LIGHT_CSS +
         THEME_ICON_CSS
@@ -12182,31 +14233,50 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /** Collapsible workbench side-panel module with a persistent-friendly toggle. */
+    function WorkspaceSection(props) {
+      const open = props.open !== false
+      return h(
+        'section',
+        { className: 'dshComfyWorkspaceSection' + (open ? ' is-open' : ''), style: props.style },
+        h(
+          'div',
+          { className: 'dshComfyWorkspaceSectionHead' },
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshComfyWorkspaceSectionToggle',
+              'aria-expanded': open,
+              title: open ? '收起「' + props.title + '」' : '展开「' + props.title + '」',
+              onClick: props.onToggle,
+            },
+            h('span', { className: 'dshComfyWorkspaceChevron', 'aria-hidden': 'true' }, h(Icon, { name: 'chevron-down', size: 12 })),
+            h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } }, props.title),
+            props.badge
+              ? h('span', { className: 'dshComfyWorkspaceSectionBadge', style: props.badgeStyle || null }, props.badge)
+              : null,
+          ),
+          props.aside || null,
+        ),
+        h(
+          'div',
+          { className: 'dshComfyWorkspaceFold' + (open ? ' is-open' : ''), 'aria-hidden': open ? undefined : 'true' },
+          h('div', { className: 'dshComfyWorkspaceFoldInner' }, props.children),
+        ),
+      )
+    }
+
     function ConfirmDialog(props) {
       useEscape(props.open, props.onClose)
       // Stays mounted through the exit animation, like the other dialogs.
-      const [shown, setShown] = useState(false)
-      const [closing, setClosing] = useState(false)
-      useEffect(() => {
-        if (props.open) {
-          setShown(true)
-          setClosing(false)
-          return undefined
-        }
-        if (!shown) return undefined
-        setClosing(true)
-        const timer = setTimeout(() => {
-          setClosing(false)
-          setShown(false)
-        }, 170)
-        return () => clearTimeout(timer)
-      }, [props.open])
-      if (!shown) return null
+      const dialog = useDialogPresence(props.open)
+      if (!dialog.shown) return null
       const danger = props.danger !== false
       return h(
         'div',
         {
-          className: 'dshComfyConfirmBackdrop' + (closing ? ' is-closing' : ''),
+          className: 'dshComfyConfirmBackdrop' + (dialog.closing ? ' is-closing' : ''),
           style: {
             position: 'fixed',
             inset: 0,
@@ -12227,7 +14297,7 @@ window.__ModuleLoader__.load({
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': props.title || '确认操作',
-            className: 'dshComfyConfirmPanel' + (closing ? ' is-closing' : ''),
+            className: 'dshComfyConfirmPanel' + (dialog.closing ? ' is-closing' : ''),
             style: {
               width: 380,
               maxWidth: 'calc(100vw - 40px)',
@@ -12305,7 +14375,8 @@ window.__ModuleLoader__.load({
         setEnabled(props.enabled !== false)
       }, [props.open])
       useEscape(props.open, props.onClose)
-      if (!props.open) return null
+      const dialog = useDialogPresence(props.open)
+      if (!dialog.shown) return null
       const area = {
         width: '100%',
         boxSizing: 'border-box',
@@ -12347,6 +14418,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
+          className: 'dshComfyModalBackdrop' + (dialog.closing ? ' is-closing' : ''),
           style: {
             position: 'fixed',
             inset: 0,
@@ -12367,6 +14439,7 @@ window.__ModuleLoader__.load({
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': '固定提示词',
+            className: 'dshComfyModalPanel' + (dialog.closing ? ' is-closing' : ''),
             style: {
               width: 560,
               maxWidth: 'calc(100vw - 40px)',
@@ -12554,6 +14627,391 @@ window.__ModuleLoader__.load({
       )
     }
 
+    /**
+     * MOSS fixed-prompt presets: named pairs of positive/negative tails.
+     * Mirrors the local text-to-image pin dialog, plus multiple presets.
+     */
+    function MossPromptPresetDialog(props) {
+      ensureWorkbenchStyle()
+      const [drafts, setDrafts] = useState([])
+      const [activeId, setActiveId] = useState('')
+      const [enabled, setEnabled] = useState(true)
+      const open = Boolean(props.open)
+      const newPreset = (name) => ({
+        id: 'moss-preset-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        name: name || '预设',
+        positive: '',
+        negative: '',
+      })
+      useEffect(() => {
+        if (!open) return
+        const list = cleanMossPresetList(props.presets)
+        if (list.length === 0) list.push(newPreset('预设 1'))
+        const wanted = String(props.activeId || '')
+        setDrafts(list)
+        setActiveId(list.some((item) => item.id === wanted) ? wanted : list[0].id)
+        setEnabled(props.enabled !== false)
+      }, [open])
+      useEscape(open, props.onClose)
+      const dialog = useDialogPresence(open)
+      if (!dialog.shown) return null
+      const active = drafts.find((item) => item.id === activeId) || null
+      const patchActive = (patch) =>
+        setDrafts((current) => current.map((item) => (item.id === activeId ? Object.assign({}, item, patch) : item)))
+      const addPreset = () => {
+        const created = newPreset('预设 ' + (drafts.length + 1))
+        setDrafts(drafts.concat([created]))
+        setActiveId(created.id)
+        setEnabled(true)
+      }
+      const duplicateActive = () => {
+        if (!active) return
+        const copy = newPreset((active.name || '预设') + ' 副本')
+        copy.positive = active.positive || ''
+        copy.negative = active.negative || ''
+        setDrafts(drafts.concat([copy]))
+        setActiveId(copy.id)
+      }
+      const removeActive = () => {
+        if (!active) return
+        const remaining = drafts.filter((item) => item.id !== active.id)
+        if (remaining.length === 0) {
+          const fresh = newPreset('预设 1')
+          setDrafts([fresh])
+          setActiveId(fresh.id)
+          return
+        }
+        setDrafts(remaining)
+        setActiveId(remaining[0].id)
+      }
+      const area = {
+        width: '100%',
+        boxSizing: 'border-box',
+        padding: '8px 10px',
+        borderRadius: 9,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 12,
+        fontFamily: 'inherit',
+        resize: 'vertical',
+        lineHeight: 1.55,
+      }
+      const btn = {
+        padding: '5px 12px',
+        borderRadius: 8,
+        border: '1px solid var(--dsw-alias-border-l2)',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 11,
+        fontWeight: 600,
+        fontFamily: 'inherit',
+        cursor: 'pointer',
+      }
+      const positivePreview = appendPresetText(
+        props.samplePrompt || '',
+        enabled && active ? active.positive : '',
+      )
+      const negativePreview = appendPresetText(
+        props.sampleNegative || '',
+        enabled && active ? active.negative : '',
+      )
+      const preview = (label, value) =>
+        h(
+          'div',
+          { style: { display: 'flex', gap: 6, alignItems: 'flex-start' } },
+          h('span', { style: { flex: 'none', width: 30, fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, label),
+          h(
+            'span',
+            { style: { flex: 1, minWidth: 0, fontSize: 11, lineHeight: 1.5, wordBreak: 'break-word', whiteSpace: 'pre-wrap' } },
+            value || '（空）',
+          ),
+        )
+      return h(
+        'div',
+        {
+          className: 'dshComfyModalBackdrop' + (dialog.closing ? ' is-closing' : ''),
+          style: {
+            position: 'fixed',
+            inset: 0,
+            zIndex: 1400,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            background: 'rgba(0, 0, 0, 0.42)',
+            backdropFilter: 'blur(2px)',
+          },
+          onClick: (event) => {
+            if (event.target === event.currentTarget) props.onClose()
+          },
+        },
+        h(
+          'div',
+          {
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '固定提示词预设',
+            className: 'dshComfyModalPanel' + (dialog.closing ? ' is-closing' : ''),
+            style: {
+              width: 620,
+              maxWidth: 'calc(100vw - 40px)',
+              maxHeight: '86vh',
+              display: 'flex',
+              flexDirection: 'column',
+              borderRadius: 16,
+              border: '1px solid var(--dsw-alias-border-l2)',
+              background: 'var(--dsw-alias-bg-base)',
+              color: 'var(--dsw-alias-label-primary)',
+              boxShadow: '0 24px 70px rgba(0, 0, 0, 0.3)',
+              overflow: 'hidden',
+            },
+          },
+          h(
+            'div',
+            {
+              style: {
+                flex: 'none',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '12px 16px',
+                borderBottom: '1px solid var(--dsw-alias-border-l2)',
+                background: 'var(--dsw-alias-bg-layer-1)',
+              },
+            },
+            h(Icon, { name: 'pin', size: 14 }),
+            h('span', { style: { fontSize: 13, fontWeight: 600 } }, '固定提示词预设 · MOSS 画板'),
+            h('span', { style: { flex: 1 } }),
+            h(
+              'button',
+              {
+                type: 'button',
+                onClick: props.onClose,
+                'aria-label': '关闭',
+                title: '关闭（Esc）',
+                style: {
+                  width: 24,
+                  height: 24,
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  padding: 0,
+                  borderRadius: '50%',
+                  border: 0,
+                  background: 'var(--dsw-alias-bg-layer-2)',
+                  color: 'var(--dsw-alias-label-secondary)',
+                  fontSize: 13,
+                  fontFamily: 'inherit',
+                  cursor: 'pointer',
+                },
+              },
+              '×',
+            ),
+          ),
+          h(
+            'div',
+            { style: { flex: 1, minHeight: 0, overflowY: 'auto', padding: 16, display: 'flex', flexDirection: 'column', gap: 12 } },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setEnabled(!enabled),
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 5,
+                    padding: '3px 9px',
+                    borderRadius: 999,
+                    border: '1px solid ' + (enabled ? '#f59e0b' : 'var(--dsw-alias-border-l2)'),
+                    background: enabled ? 'rgba(245, 158, 11, 0.14)' : 'transparent',
+                    color: enabled ? '#f59e0b' : 'var(--dsw-alias-label-secondary)',
+                    fontSize: 10,
+                    fontWeight: 600,
+                    fontFamily: 'inherit',
+                    cursor: 'pointer',
+                    flex: 'none',
+                  },
+                },
+                enabled ? '已钉住' : '已停用',
+              ),
+              h('span', null, '停用后预设保留，但生成时不再追加'),
+              h('span', { style: { flex: 1 } }),
+              h(
+                'span',
+                { style: { fontSize: 10, whiteSpace: 'nowrap' } },
+                enabled && active && (active.positive.trim() || active.negative.trim()) ? '生效中' : '未生效',
+              ),
+            ),
+            h(
+              'div',
+              { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 } },
+              h('span', { style: { fontSize: 11, fontWeight: 600, marginRight: 2 } }, '预设'),
+              ...drafts.map((item) =>
+                h(
+                  'button',
+                  {
+                    key: item.id,
+                    type: 'button',
+                    onClick: () => setActiveId(item.id),
+                    title: item.name || '未命名预设',
+                    style: {
+                      maxWidth: 180,
+                      padding: '4px 9px',
+                      borderRadius: 999,
+                      border: '1px solid ' + (item.id === activeId ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-border-l2)'),
+                      background:
+                        item.id === activeId
+                          ? 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent)'
+                          : 'var(--dsw-alias-bg-layer-1)',
+                      color: item.id === activeId ? 'var(--dsw-alias-label-primary)' : 'var(--dsw-alias-label-secondary)',
+                      fontSize: 11,
+                      fontFamily: 'inherit',
+                      fontWeight: item.id === activeId ? 600 : 400,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      cursor: 'pointer',
+                    },
+                  },
+                  item.name || '未命名预设',
+                ),
+              ),
+              h('button', { type: 'button', style: btn, onClick: addPreset }, '+ 新建'),
+            ),
+            active
+              ? h(
+                  'div',
+                  { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                    '预设名称（可按模型命名，例如「MOSS 人像质量词」）',
+                    h('input', {
+                      value: active.name,
+                      placeholder: '预设名称',
+                      style: Object.assign({}, area, { resize: 'none', minHeight: 32 }),
+                      onChange: (event) => patchActive({ name: event.target.value }),
+                    }),
+                  ),
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                    '正向固定词（追加到整图描述末尾）',
+                    h('textarea', {
+                      value: active.positive,
+                      rows: 3,
+                      placeholder: '例如：masterpiece, best quality, very aesthetic, ultra-detailed',
+                      style: area,
+                      onChange: (event) => patchActive({ positive: event.target.value }),
+                    }),
+                  ),
+                  h(
+                    'label',
+                    { style: { display: 'flex', flexDirection: 'column', gap: 5, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                    '负向固定词（追加到负面提示词末尾）',
+                    h('textarea', {
+                      value: active.negative,
+                      rows: 3,
+                      placeholder: '例如：worst quality, low quality, lowres, bad anatomy',
+                      style: area,
+                      onChange: (event) => patchActive({ negative: event.target.value }),
+                    }),
+                  ),
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                    h('button', { type: 'button', style: btn, onClick: duplicateActive }, '复制当前'),
+                    h('button', { type: 'button', style: btn, onClick: removeActive }, '删除当前'),
+                    h('span', { style: { flex: 1 } }),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        style: btn,
+                        onClick: () => patchActive({ positive: '', negative: '' }),
+                      },
+                      '清空当前固定词',
+                    ),
+                  ),
+                )
+              : null,
+            h(
+              'div',
+              { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+              h('span', { style: { fontSize: 11, fontWeight: 600 } }, '实际发送（示例，用工作台当前文本预览）'),
+              h(
+                'div',
+                {
+                  style: {
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 5,
+                    padding: '8px 10px',
+                    borderRadius: 9,
+                    border: '1px dashed var(--dsw-alias-border-l2)',
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                    maxHeight: 130,
+                    overflowY: 'auto',
+                  },
+                },
+                preview('正向', positivePreview),
+                preview('负向', negativePreview),
+              ),
+              h(
+                'span',
+                { style: { fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+                '只修改实际提交内容，不改写工作台里的整图描述和负面提示词正文；固定词总是在正文末尾。',
+              ),
+            ),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                flex: 'none',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                padding: '10px 16px',
+                borderTop: '1px solid var(--dsw-alias-border-l2)',
+                background: 'var(--dsw-alias-bg-layer-1)',
+              },
+            },
+            h('span', { style: { flex: 1, fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, drafts.length + ' 套预设 · 随工作台本机保存'),
+            h('button', { type: 'button', style: btn, onClick: props.onClose }, '取消'),
+            h(
+              'button',
+              {
+                type: 'button',
+                style: Object.assign({}, btn, {
+                  background: 'var(--dsw-alias-state-business-primary)',
+                  borderColor: 'var(--dsw-alias-state-business-primary)',
+                  color: 'var(--dshcomfy-on-brand, #ffffff)',
+                }),
+                onClick: () =>
+                  props.onSave({
+                    presets: cleanMossPresetList(
+                      drafts.map((item) => ({
+                        id: item.id,
+                        name: String(item.name || '').trim() || '未命名预设',
+                        positive: String(item.positive || '').trim(),
+                        negative: String(item.negative || '').trim(),
+                      })),
+                    ),
+                    activeId,
+                    enabled,
+                  }),
+              },
+              '保存',
+            ),
+          ),
+        ),
+      )
+    }
+
     /** Edit the custom prompt-writing rules per style (tags vs natural language). */
     function PromptRulesDialog(props) {
       ensureWorkbenchStyle()
@@ -12593,7 +15051,8 @@ window.__ModuleLoader__.load({
         return pairs.some((pair) => pair[0] === draftEffort) ? pairs : [[draftEffort, draftEffort]].concat(pairs)
       })()
       useEscape(props.open, props.onClose)
-      if (!props.open) return null
+      const dialog = useDialogPresence(props.open)
+      if (!dialog.shown) return null
       const field = {
         width: '100%',
         boxSizing: 'border-box',
@@ -12618,6 +15077,20 @@ window.__ModuleLoader__.load({
         fontFamily: 'inherit',
         cursor: 'pointer',
       }
+      // Both fields of the top row share one box: the model picker and the effort
+      // dropdown have to read as two fields of the same form.
+      const pickerBox = {
+        height: 36,
+        boxSizing: 'border-box',
+        padding: '0 10px',
+        borderRadius: 9,
+        fontSize: 12,
+        lineHeight: 1.55,
+        fontFamily: 'inherit',
+        background: 'var(--dsw-alias-bg-layer-1)',
+        color: 'var(--dsw-alias-label-primary)',
+        border: '1px solid var(--dsw-alias-border-l2)',
+      }
       const block = (title, hint, value, onChange) =>
         h(
           'div',
@@ -12635,6 +15108,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
+          className: 'dshComfyModalBackdrop' + (dialog.closing ? ' is-closing' : ''),
           style: {
             position: 'fixed',
             inset: 0,
@@ -12655,6 +15129,7 @@ window.__ModuleLoader__.load({
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': '提示词写作规则',
+            className: 'dshComfyModalPanel' + (dialog.closing ? ' is-closing' : ''),
             style: {
               width: 640,
               maxWidth: 'calc(100vw - 40px)',
@@ -12666,7 +15141,6 @@ window.__ModuleLoader__.load({
               background: 'var(--dsw-alias-bg-base)',
               boxShadow: '0 24px 70px rgba(0, 0, 0, 0.3)',
               overflow: 'hidden',
-              animation: 'dshPageIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both',
             },
           },
           h(
@@ -12688,26 +15162,12 @@ window.__ModuleLoader__.load({
               'button',
               {
                 type: 'button',
+                className: 'dshComfyDialogClose',
                 onClick: props.onClose,
                 'aria-label': '关闭',
                 title: '关闭（Esc）',
-                style: {
-                  width: 24,
-                  height: 24,
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  padding: 0,
-                  borderRadius: '50%',
-                  border: 0,
-                  background: 'var(--dsw-alias-bg-layer-2)',
-                  color: 'var(--dsw-alias-label-secondary)',
-                  fontSize: 13,
-                  fontFamily: 'inherit',
-                  cursor: 'pointer',
-                },
               },
-              '×',
+              h(Icon, { name: 'x', size: 13 }),
             ),
           ),
           h(
@@ -12734,20 +15194,7 @@ window.__ModuleLoader__.load({
                   title: '润色模型（跟随默认时用 DSH 当前选中的模型）',
                   menuMinWidth: 300,
                   chevron: true,
-                  // The same box as the select beside it: this dialog is a form, so
-                  // the picker has to read as one of its fields, not a toolbar chip.
-                  triggerStyle: {
-                    height: 36,
-                    boxSizing: 'border-box',
-                    padding: '0 10px',
-                    borderRadius: 9,
-                    fontSize: 12,
-                    lineHeight: 1.55,
-                    fontFamily: 'inherit',
-                    background: 'var(--dsw-alias-bg-layer-1)',
-                    color: 'var(--dsw-alias-label-primary)',
-                    border: '1px solid var(--dsw-alias-border-l2)',
-                  },
+                  triggerStyle: pickerBox,
                   onPick: (next) => {
                     const parsed = parseRouteKey(next)
                     setDraftProvider(parsed.provider)
@@ -12767,14 +15214,18 @@ window.__ModuleLoader__.load({
                   },
                 },
                 '思考强度',
-                h(
-                  'select',
-                  // Same explicit box as the model picker: a native select is a hair
-                  // taller than a padded input, which is what looked off. Zero vertical
-                  // padding + a fixed height centers the text the way the picker does.
-                  { value: draftEffort, style: Object.assign({}, field, { height: 36, padding: '0 10px' }), onChange: (event) => setDraftEffort(event.target.value) },
-                  effortPairs.map(([value, text]) => h('option', { key: value, value }, text)),
-                ),
+                // The plugin's own dropdown, not a native select: the native popup
+                // is drawn by the OS, so it ignores this dialog's theme and every
+                // other field in the form.
+                h(Dropdown, {
+                  title: '思考强度',
+                  value: draftEffort,
+                  options: effortPairs.map(([value, text]) => ({ value, label: text })),
+                  onPick: setDraftEffort,
+                  menuMinWidth: 180,
+                  chevron: true,
+                  triggerStyle: pickerBox,
+                }),
               ),
             ),
             block(
@@ -12835,7 +15286,8 @@ window.__ModuleLoader__.load({
       ensureWorkbenchStyle()
       const [history, setHistory] = usePref('promptWriteHistory')
       useEscape(props.open, props.onClose)
-      if (!props.open) return null
+      const dialog = useDialogPresence(props.open)
+      if (!dialog.shown) return null
       const list = Array.isArray(history) ? history : []
       const btn = {
         padding: '5px 12px',
@@ -12851,6 +15303,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
+          className: 'dshComfyModalBackdrop' + (dialog.closing ? ' is-closing' : ''),
           style: {
             position: 'fixed',
             inset: 0,
@@ -12871,6 +15324,7 @@ window.__ModuleLoader__.load({
             role: 'dialog',
             'aria-modal': 'true',
             'aria-label': '提示词对话',
+            className: 'dshComfyModalPanel' + (dialog.closing ? ' is-closing' : ''),
             style: {
               width: 640,
               maxWidth: 'calc(100vw - 40px)',
@@ -12882,7 +15336,6 @@ window.__ModuleLoader__.load({
               background: 'var(--dsw-alias-bg-base)',
               boxShadow: '0 24px 70px rgba(0, 0, 0, 0.3)',
               overflow: 'hidden',
-              animation: 'dshPageIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both',
             },
           },
           h(
@@ -15575,6 +18028,7 @@ window.__ModuleLoader__.load({
       const [strokeCount, setStrokeCount] = useState(0)
       const [dirty, setDirty] = useState(false)
       const [error, setError] = useState('')
+      const dialog = useDialogPresence(open)
 
       const stageRef = useRef(null)
       const viewRef = useRef(null)
@@ -15873,7 +18327,7 @@ window.__ModuleLoader__.load({
         props.onClose && props.onClose()
       }
 
-      if (!open) return null
+      if (!dialog.shown) return null
 
       const btn = {
         padding: '5px 10px',
@@ -15899,6 +18353,7 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
+          className: 'dshComfyModalBackdrop' + (dialog.closing ? ' is-closing' : ''),
           style: {
             position: 'fixed',
             inset: 0,
@@ -15906,12 +18361,15 @@ window.__ModuleLoader__.load({
             display: 'flex',
             background: 'rgba(0, 0, 0, 0.72)',
             backdropFilter: 'blur(3px)',
-            animation: 'dshComfyOverlayIn 150ms ease-out both',
           },
         },
         h(
           'div',
           {
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '画蒙版',
+            className: 'dshComfyModalPanel' + (dialog.closing ? ' is-closing' : ''),
             style: {
               margin: 'auto',
               width: 'min(1100px, calc(100vw - 48px))',
@@ -15924,7 +18382,6 @@ window.__ModuleLoader__.load({
               color: 'var(--dsw-alias-label-primary)',
               boxShadow: '0 28px 80px rgba(0, 0, 0, 0.5)',
               overflow: 'hidden',
-              animation: 'dshComfyPanelIn 190ms cubic-bezier(.23, 1, .32, 1) both',
             },
           },
           // 标题栏
@@ -16136,6 +18593,17 @@ window.__ModuleLoader__.load({
     function OnlineImagePanel(props) {
       ensureWorkbenchStyle()
       ensureJobStyle()
+      // Right panel width: same drag / double-click-to-reset behaviour as the
+      // canvas workspace, stored under a key of its own.
+      const [panelWidth, setPanelWidthPref] = usePref('remotePanelWidth')
+      const [livePanelWidth, setLivePanelWidth] = useState(null)
+      const panelDragRef = useRef(null)
+      const [winW, setWinW] = useState(() => (typeof window !== 'undefined' ? window.innerWidth : 1280))
+      useEffect(() => {
+        const onResize = () => setWinW(window.innerWidth)
+        window.addEventListener('resize', onResize)
+        return () => window.removeEventListener('resize', onResize)
+      }, [])
       const [provider, setProvider] = usePref('remoteProvider')
       const [mode, setMode] = usePref('remoteMode')
       // ---------------------------------------------------------------- 多端点配置
@@ -16781,7 +19249,7 @@ window.__ModuleLoader__.load({
               width: Number(customW) || 0,
               height: Number(customH) || 0,
               proxy: proxySpec,
-              // 只有直连的文生图会真的走流式，宿主会自己判断代理
+              // 仅为 GPT Image 请求预览；宿主按模型族决定是否流式，并在不支持时自动回退
               stream: mode !== 'edit',
             }),
           })
@@ -16810,7 +19278,13 @@ window.__ModuleLoader__.load({
                   continue
                 }
                 if (event.type === 'partial' && event.b64) {
-                  remoteJobStore.update({ progress: { index: Number(event.index) || 0, b64: event.b64 } })
+                  remoteJobStore.update({
+                    progress: {
+                      index: Number(event.index) || 0,
+                      b64: event.b64,
+                      mime: typeof event.mime === 'string' && event.mime ? event.mime : 'image/png',
+                    },
+                  })
                 } else if (event.type === 'error') {
                   throw new Error(event.error || '请求失败')
                 } else if (event.type === 'done') {
@@ -16827,12 +19301,14 @@ window.__ModuleLoader__.load({
           const list = Array.isArray(data.b64List) ? data.b64List : data.b64 ? [data.b64] : []
           if (saveDir && list.length > 0) {
             let savedAny = false
-            for (const b64 of list) {
+            for (let index = 0; index < list.length; index += 1) {
+              const b64 = list[index]
+              const mime = Array.isArray(data.mimeList) ? String(data.mimeList[index] || '') : ''
               try {
                 const saved = await fetch('/plugin/comfy-canvas/save-image', {
                   method: 'POST',
                   headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify({ dir: saveDir, b64 }),
+                  body: JSON.stringify({ dir: saveDir, b64, mime }),
                 })
                 const savedData = await saved.json().catch(() => null)
                 if (savedData && savedData.ok) savedAny = true
@@ -16852,17 +19328,7 @@ window.__ModuleLoader__.load({
           remoteJobStore.update({ busy: false, since: 0, progress: null })
         }
       }
-      const field = {
-        width: '100%',
-        boxSizing: 'border-box',
-        padding: '7px 10px',
-        borderRadius: 9,
-        border: '1px solid var(--dsw-alias-border-l2)',
-        background: 'var(--dsw-alias-bg-layer-1)',
-        color: 'var(--dsw-alias-label-primary)',
-        fontSize: 12,
-        fontFamily: 'inherit',
-        }
+      const field = Object.assign({}, ONLINE_FIELD, { width: '100%' })
       // 下拉里显示「英文（中文说明）」，但提交的值仍是英文——只影响可读性。
       const OPTION_LABELS = {
         size: {
@@ -16904,17 +19370,7 @@ window.__ModuleLoader__.load({
       const labelOf = (group, value) => (OPTION_LABELS[group] && OPTION_LABELS[group][value]) || value
 
       // 自绘下拉的触发器：和上面的字段盒子完全同规格，避免原生 select 的灰边。
-      const pickerBox = {
-        minHeight: 0,
-        boxSizing: 'border-box',
-        padding: '7px 10px',
-        borderRadius: 9,
-        fontSize: 12,
-        fontFamily: 'inherit',
-        background: 'var(--dsw-alias-bg-layer-1)',
-        color: 'var(--dsw-alias-label-primary)',
-        border: '1px solid var(--dsw-alias-border-l2)',
-      }
+      const pickerBox = Object.assign({}, ONLINE_FIELD, { minHeight: 0 })
       const label = {
         display: 'flex',
         flexDirection: 'column',
@@ -16937,13 +19393,79 @@ window.__ModuleLoader__.load({
         if (fresh.length === 0) return album
         // 设了保存目录时，新图已经进了相册（排在第一位），不用再叠一份 base64
         if (saveDir && album.length > 0) return album
-        const freshItems = fresh.map((b64, index) => ({
-          url: 'data:image/png;base64,' + b64,
-          filename: '新图-' + (index + 1) + '.png',
-        }))
+        const freshMimes = result && Array.isArray(result.mimeList) ? result.mimeList : []
+        const freshItems = fresh.map((b64, index) => {
+          const mime = String(freshMimes[index] || 'image/png').toLowerCase()
+          const ext =
+            mime === 'image/jpeg'
+              ? 'jpg'
+              : mime === 'image/webp'
+                ? 'webp'
+                : mime === 'image/gif'
+                  ? 'gif'
+                  : mime === 'image/bmp'
+                    ? 'bmp'
+                    : 'png'
+          return {
+            url: 'data:' + mime + ';base64,' + b64,
+            filename: '新图-' + (index + 1) + '.' + ext,
+          }
+        })
         return freshItems.concat(album)
       }, [savedFiles, result, saveDir])
 
+      // Sidebar can be dragged wider; the value persists as a preference. No
+      // stored width (or the old 280 default) follows the window instead, so the
+      // panel is not a narrow strip on a 1080p / 2K screen.
+      const autoSide = Math.round(clamp(winW * 0.22, 280, 420))
+      const storedSide = Number(panelWidth) || 0
+      const sidePx = clamp(
+        livePanelWidth === null ? (storedSide === 0 || storedSide === 280 ? autoSide : storedSide) : livePanelWidth,
+        220,
+        560,
+      )
+      const onPanelMove = (event) => {
+        const drag = panelDragRef.current
+        if (!drag) return
+        setLivePanelWidth(clamp(drag.startWidth + (drag.startX - event.clientX), 220, 560))
+      }
+      const onPanelUp = () => {
+        if (!panelDragRef.current) return
+        panelDragRef.current = null
+        window.removeEventListener('pointermove', onPanelMove)
+        window.removeEventListener('pointerup', onPanelUp)
+        window.removeEventListener('pointercancel', onPanelUp)
+        setLivePanelWidth((current) => {
+          if (current !== null) setPanelWidthPref(clamp(current, 220, 560))
+          return null
+        })
+      }
+      const onPanelDown = (event) => {
+        event.preventDefault()
+        panelDragRef.current = { startX: event.clientX, startWidth: sidePx }
+        setLivePanelWidth(sidePx)
+        window.addEventListener('pointermove', onPanelMove)
+        window.addEventListener('pointerup', onPanelUp)
+        window.addEventListener('pointercancel', onPanelUp)
+      }
+      // Corner size readout on the stage: the chosen custom size, else the preset.
+      const sizeMatch = /^(\d+)x(\d+)$/.exec(String(size || ''))
+      const sizeReadout =
+        sizeMode === 'custom'
+          ? String(customW || '?') + ' × ' + String(customH || '?')
+          : sizeMatch
+            ? sizeMatch[1] + ' × ' + sizeMatch[2]
+            : String(size || 'auto')
+      const remoteFamilyHint = (() => {
+        if (provider === 'minimax') return 'MiniMax 专用接口 · 宽高比 / 提示词优化'
+        const id = String(modelForRequest || '').toLowerCase()
+        if (/^gpt-image(?:$|[-_.])/.test(id)) return 'GPT Image · 流式预览，不支持时自动回退'
+        if (/^nano-banana(?:$|[-_.])/.test(id)) return 'Nano Banana · 非流式 · URL / Base64'
+        if (/^(?:doubao[-_])?seedream(?:$|[-_.])/.test(id)) return 'Seedream · 非流式 · 通用参数'
+        if (/^minimax(?:$|[-_.])/.test(id) && id.includes('image')) return 'MiniMax 兼容 · 非流式 · 通用参数'
+        if (/^midjourney(?:$|[-_.\s])/.test(id)) return 'Midjourney · 非流式 · URL / 多图 / 任务'
+        return '通用兼容 · 非流式 · 通用参数'
+      })()
       const btn = {
         padding: '5px 10px',
         borderRadius: 8,
@@ -16959,71 +19481,484 @@ window.__ModuleLoader__.load({
         'div',
         {
           className: props.night ? 'dshComfySurface-dark' : 'dshComfySurface-light',
-          style: {
-            display: 'flex',
-            gap: 16,
-            height: '100%',
-            boxSizing: 'border-box',
-            padding: 16,
-            background: 'var(--dsw-alias-bg-base)',
-            color: 'var(--dsw-alias-label-primary)',
-            overflow: 'hidden',
-          },
+          style: ONLINE_SHELL,
         },
         h(
           'div',
-          {
-            style: {
-              width: 360,
-              flex: 'none',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 12,
-            },
-          },
-          // 表单单独滚动，页脚留在外面：按钮的发光不能被滚动容器裁剪。
+          { className: 'dshComfyWorkbenchBar', style: ONLINE_TOOLBAR },
           h(
-            'div',
+            'button',
             {
+              title: '返回工作台选择',
+              onClick: props.onBack,
               style: {
-                flex: '1 1 auto',
-                minHeight: 0,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 12,
-                overflowY: 'auto',
-                paddingRight: 2,
+                flexShrink: 0,
+                display: 'inline-flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                width: 30,
+                borderRadius: 8,
+                border: '1px solid var(--dsw-alias-border-l2)',
+                background: 'var(--dsw-alias-bg-layer-2)',
+                color: 'var(--dsw-alias-label-primary)',
+                cursor: 'pointer',
+                transition: 'transform .16s ease, box-shadow .16s ease',
+              },
+              onMouseEnter: (event) => {
+                event.currentTarget.style.transform = 'translateY(-1px)'
+                event.currentTarget.style.boxShadow = '0 4px 12px rgba(0, 0, 0, 0.15)'
+              },
+              onMouseLeave: (event) => {
+                event.currentTarget.style.transform = 'none'
+                event.currentTarget.style.boxShadow = 'none'
               },
             },
+            h(
+              'svg',
+              { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2.6, strokeLinecap: 'round', strokeLinejoin: 'round' },
+              h('path', { d: 'M19 12H5' }),
+              h('path', { d: 'm12 19-7-7 7-7' }),
+            ),
+          ),
+          h('span', { style: { fontSize: 11, fontWeight: 600, color: 'var(--dsw-alias-label-primary)', flex: 'none' } }, '在线 API'),
           h(
             'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-            h('button', { type: 'button', style: btn, onClick: props.onBack }, '返回'),
-            h('div', { style: { fontSize: 14, fontWeight: 600 } }, '在线 API 出图'),
-            h('span', { style: { flex: 1 } }),
-            h(SurfaceThemeButton, { night: props.night, mode: props.themeMode, onClick: props.onTheme }),
+            { style: { flex: 'none', width: 150 } },
+            h(Dropdown, {
+              title: '选择站点配置',
+              value: activeProfile ? activeProfile.id : '',
+              options: profileList.map((item, index) => ({
+                value: item.id,
+                label: item.name || '站点 ' + (index + 1),
+              })),
+              onPick: (id) => setActiveProfileId(id),
+              dark: props.night,
+              menuMinWidth: 200,
+              triggerStyle: ONLINE_FIELD,
+            }),
           ),
-          h(SegmentToggle, {
-            options: [
-              { value: 'openai', label: 'OpenAI 兼容' },
-              { value: 'minimax', label: 'MiniMax' },
-            ],
-            value: provider,
-            onChange: setProvider,
+          h('span', { className: 'dshComfyBarSep' }),
+          h(
+            'div',
+            { style: { flex: 'none', width: 220 } },
+            modelOptions.length > 0
+              ? h(Dropdown, {
+                  title: '模型（' + modelOptions.length + ' 个可选）',
+                  menuPlacement: 'down',
+                  menuAlign: 'left',
+                  placeholder: model || (provider === 'minimax' ? 'image-01' : '选择模型'),
+                  value: model || '',
+                  options: (modelOptions.indexOf(model) >= 0 ? modelOptions : [model, ...modelOptions])
+                    .filter(Boolean)
+                    .map((item) => ({ value: item, label: item })),
+                  onPick: (value) => setModel(value),
+                  dark: props.night,
+                  menuMinWidth: 260,
+                  triggerStyle: ONLINE_FIELD,
+                })
+              : h('input', {
+                  value: model || '',
+                  placeholder: provider === 'minimax' ? 'image-01' : 'gpt-image-2.5-flare-c',
+                  style: Object.assign({}, ONLINE_FIELD, { width: '100%' }),
+                  onChange: (event) => setModel(event.target.value),
+                }),
+          ),
+          h('span', { className: 'dshComfyBarSep' }),
+          provider === 'minimax'
+            ? null
+            : h(
+                React.Fragment,
+                null,
+                h('span', { style: ONLINE_LABEL }, '尺寸'),
+                h(
+                  'div',
+                  { style: { flex: 'none', width: 150 } },
+                  h(Dropdown, {
+                    title: '尺寸',
+                    value: sizeMode === 'custom' ? 'custom' : size,
+                    options: ['1024x1024', '1536x1024', '1024x1536', 'auto', 'custom'].map((option) => ({
+                      value: option,
+                      label: labelOf('size', option),
+                    })),
+                    onPick: (value) => {
+                      if (value === 'custom') {
+                        setSizeMode('custom')
+                        seedCustomSize()
+                      } else {
+                        setSizeMode('preset')
+                        setSize(value)
+                      }
+                    },
+                    dark: props.night,
+                    menuMinWidth: 200,
+                    triggerStyle: ONLINE_FIELD,
+                  }),
+                ),
+              ),
+          h('span', { style: ONLINE_LABEL }, '数量'),
+          h('input', {
+            type: 'number',
+            min: 1,
+            max: provider === 'minimax' ? 9 : 4,
+            value: count,
+            style: Object.assign({}, ONLINE_FIELD, { width: 52 }),
+            onChange: (event) => {
+              const max = provider === 'minimax' ? 9 : 4
+              const next = Math.min(Math.max(1, Math.trunc(Number(event.target.value) || 1)), max)
+              setCount(next)
+            },
           }),
-          h(SegmentToggle, {
-            options: [
-              { value: 't2i', label: '文生图' },
-              { value: 'edit', label: '参考图编辑' },
-            ],
-            value: mode,
-            onChange: setMode,
+          h('span', { style: { flex: 1 } }),
+          h(
+            'button',
+            {
+              type: 'button',
+              className: 'dshCanvasGhost',
+              title: '代理设置（开关 / 地址 / 测试连通）',
+              style: { flexShrink: 0 },
+              onClick: () => setProxyOpen(true),
+            },
+            proxyOn ? '代理 · 开' : '代理 · 关',
+          ),
+          h(SurfaceThemeButton, {
+            night: props.night,
+            mode: props.themeMode,
+            onClick: props.onTheme,
+            size: 30,
           }),
+        ),
+        h(
+          'div',
+          { style: ONLINE_BODY },
+          h(
+            'div',
+            { className: 'dshComfyDesk', style: ONLINE_STAGE },
+            stageImages.length > 0
+              ? h(
+                  'div',
+                  {
+                    className: 'dshComfySheet',
+                    style: {
+                      position: 'relative',
+                      display: 'flex',
+                      flex: '0 1 auto',
+                      maxWidth: '100%',
+                      maxHeight: '100%',
+                      minWidth: 0,
+                      minHeight: 0,
+                    },
+                  },
+                  // 生成中的浮卡：与侧边栏相册那条同款（脉动点 + 文案 + 秒数），
+                  // 流式中间图直接显示在卡片里，越到后面越清晰。
+                  busy
+                    ? h(
+                        'div',
+                        {
+                          style: {
+                            position: 'absolute',
+                            top: 12,
+                            left: 12,
+                            zIndex: 8,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 8,
+                            maxWidth: 'calc(100% - 24px)',
+                            padding: '6px 10px',
+                            borderRadius: 10,
+                            border: '1px solid var(--dsw-alias-border-l2)',
+                            background: 'var(--dsw-alias-bg-base)',
+                            boxShadow: '0 10px 26px rgba(0, 0, 0, 0.32)',
+                            animation: 'dshComfyPanelIn 180ms cubic-bezier(.23, 1, .32, 1) both',
+                          },
+                        },
+                        h(JobClock, {
+                          since: jobSince,
+                          label: '正在生成',
+                          detail: remoteProgress
+                            ? '中间图 ' + (remoteProgress.index + 1) + '/' + count
+                            : '等待第一张…',
+                        }),
+                        remoteProgress
+                          ? h('img', {
+                              src: 'data:' + (remoteProgress.mime || 'image/png') + ';base64,' + remoteProgress.b64,
+                              alt: '',
+                              title: '第 ' + (remoteProgress.index + 1) + ' 张中间图',
+                              style: {
+                                width: 64,
+                                height: 64,
+                                borderRadius: 6,
+                                objectFit: 'cover',
+                                border: '1px solid var(--dsw-alias-border-l2)',
+                                flex: 'none',
+                                animation: 'dshComfyViewerFadeIn 180ms ease-out both',
+                              },
+                            })
+                          : null,
+                      )
+                    : null,
+                  h(ImageViewer, {
+                    // 和本地文生图同一套嵌入式查看器：选中的大图 + 未选中的缩略图条。
+                    // 新图落盘后列表首位会变，用首个文件名当 key：重挂载即自动切到新图。
+                    key: 'remote-' + (stageImages[0] ? stageImages[0].filename : 'none') + '-' + stageImages.length,
+                    embedded: true,
+                    // The stage already is the surface: no viewer panel behind the picture.
+                    flush: true,
+                    theme: props.night ? 'dark' : 'light',
+                    images: stageImages,
+                    startIndex: 0,
+                    filename: stageImages[0] ? stageImages[0].filename : '',
+                    onClose: () => {},
+                  }),
+                )
+              : h(
+                  'div',
+                  {
+                    style: {
+                      display: 'flex',
+                      flexDirection: 'column',
+                      alignItems: 'center',
+                      gap: 8,
+                      color: 'var(--dsw-alias-label-secondary)',
+                    },
+                  },
+                  h(Icon, { name: 'images', size: 34 }),
+                  busy
+                    ? h(JobClock, {
+                        since: jobSince,
+                        label: '正在生成',
+                        detail: remoteProgress ? '中间图 ' + (remoteProgress.index + 1) + '/' + count : '',
+                      })
+                    : h('div', { style: { fontSize: 12 } }, saveDir ? '这个目录里还没有图' : '先在右侧选择保存目录'),
+                  savedError
+                    ? h(
+                        'div',
+                        { style: { fontSize: 10, color: 'var(--dsw-alias-state-error-primary)', maxWidth: 320, textAlign: 'center', lineHeight: 1.5 } },
+                        '相册读取失败：' + savedError + (savedError.includes('fetch failed') ? '（ComfyUI 可能没启动）' : ''),
+                      )
+                    : null,
+                ),
+            // 右下角尺寸读数：与 MOSS 画板同款，纯展示。
+            h(
+              'div',
+              {
+                style: {
+                  position: 'absolute',
+                  right: 12,
+                  bottom: 8,
+                  fontSize: 10,
+                  fontVariantNumeric: 'tabular-nums',
+                  color: 'var(--dsw-alias-label-secondary)',
+                  opacity: 0.75,
+                  pointerEvents: 'none',
+                  userSelect: 'none',
+                },
+              },
+              sizeReadout,
+            ),
+            job.error || error
+              ? h(
+                  'div',
+                  {
+                    key: job.error || error,
+                    title: job.error || error,
+                    className: 'dshComfyStatusPill',
+                    style: {
+                      position: 'absolute',
+                      left: '50%',
+                      bottom: 12,
+                      transform: 'translateX(-50%)',
+                      maxWidth: '60%',
+                      padding: '4px 12px',
+                      borderRadius: 999,
+                      // This pill only ever carries an error, so it reads in the error
+                      // colour instead of the muted one the canvas board uses.
+                      border: '1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary) 35%, transparent)',
+                      background: 'var(--dsw-alias-bg-base)',
+                      color: 'var(--dsw-alias-state-error-primary)',
+                      fontSize: 11,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                      pointerEvents: 'none',
+                    },
+                  },
+                  job.error || error,
+                )
+              : null,
+          ),
+          h(
+            'div',
+            { style: Object.assign({}, ONLINE_SIDE, { width: sidePx, position: 'relative' }) },
+            h('div', {
+              style: {
+                position: 'absolute',
+                left: 0,
+                top: 0,
+                bottom: 0,
+                width: 4,
+                cursor: 'col-resize',
+                zIndex: 5,
+              },
+              title: '拖动调整宽度（双击恢复默认）',
+              onPointerDown: onPanelDown,
+              onDoubleClick: () => setPanelWidthPref(0),
+            }),
+            h('div', { style: ONLINE_AREA },
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'baseline', gap: 8 } },
+            h('span', { style: { fontSize: 11, fontWeight: 600 } }, '提示词'),
+          ),
+          // Two separate switches: keep a gap between them so they do not read as
+          // one stacked control.
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
+            h(SegmentToggle, {
+              options: [
+                { value: 'openai', label: 'OpenAI 兼容' },
+                { value: 'minimax', label: 'MiniMax' },
+              ],
+              value: provider,
+              onChange: setProvider,
+            }),
+            h(SegmentToggle, {
+              options: [
+                { value: 't2i', label: '文生图' },
+                { value: 'edit', label: '参考图编辑' },
+              ],
+              value: mode,
+              onChange: setMode,
+            }),
+          ),
+          h(
+            'div',
+            { style: { fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+            remoteFamilyHint,
+          ),
+          h(
+            'div',
+            { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+              h(
+                'span',
+                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
+                mode === 'edit' ? '修改要求' : 'Prompt',
+              ),
+              h('span', { style: { flex: 1 } }),
+            ),
+            h('textarea', {
+              value: prompt,
+              rows: 6,
+              placeholder:
+                mode === 'edit'
+                  ? '描述怎么改这张参考图…'
+                  : '描述要画的图…（也可以先写需求，点「AI 写/润色」）',
+              style: ONLINE_AREA_INPUT,
+              onChange: (event) => setPrompt(event.target.value),
+            }),
+            // 与本地文生图同一套：风格切换 + AI 写/润色（渐变橙红）+ 规则 + 对话 + 钉住。
+            h(
+              'div',
+              { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+              h(SegmentToggle, {
+                compact: true,
+                style: { flex: 'none' },
+                options: [
+                  { value: 'tags', label: 'SD 标签' },
+                  { value: 'natural', label: '自然语言' },
+                ],
+                value: promptStyle === 'tags' ? 'tags' : 'natural',
+                onChange: setPromptStyle,
+              }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: aiBusy,
+                  onClick: aiWrite,
+                  title: 'AI 写 / 润色提示词',
+                  className: 'dshComfyAiBtn',
+                  style: {
+                    flex: '1 1 auto',
+                    minWidth: 0,
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: 5,
+                    padding: '6px 9px',
+                    borderRadius: 8,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    fontFamily: 'inherit',
+                    whiteSpace: 'nowrap',
+                    cursor: aiBusy ? 'default' : 'pointer',
+                  },
+                },
+                h(Icon, { name: 'sparkles', size: 12 }),
+                aiBusy ? '生成中…' : 'AI 写/润色',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setRulesOpen(true),
+                  title: '编辑提示词写作规则',
+                  style: {
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    background: 'transparent',
+                    color: 'var(--dsw-alias-label-secondary)',
+                    fontSize: 10,
+                    fontFamily: 'inherit',
+                    cursor: 'pointer',
+                  },
+                },
+                '规则',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  onClick: () => setHistoryOpen(true),
+                  title: '查看提示词对话记录',
+                  style: {
+                    padding: '3px 8px',
+                    borderRadius: 6,
+                    border: '1px solid var(--dsw-alias-border-l2)',
+                    background: 'transparent',
+                    color: 'var(--dsw-alias-label-secondary)',
+                    fontSize: 10,
+                    fontFamily: 'inherit',
+                    cursor: 'pointer',
+                  },
+                },
+                '对话',
+              ),
+            ),
+            h('textarea', {
+              value: aiExtra,
+              rows: 2,
+              placeholder: '额外要求（可留空）：想让 AI 怎么改，例如更有电影感、补充材质细节',
+              style: Object.assign({}, field, { resize: 'vertical', lineHeight: 1.5 }),
+              onChange: (event) => setAiExtra(event.target.value),
+            }),
+            aiError
+              ? h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-state-error-primary)' } }, aiError)
+              : null,
+          ),
           mode === 'edit'
             ? h(
                 'div',
                 { style: { display: 'flex', flexDirection: 'column', gap: 6 } },
-                h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '参考图'),
+                h(
+                  'div',
+                  { style: { display: 'flex', alignItems: 'baseline', gap: 8, margin: '14px 0 2px', paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } },
+                  h('span', { style: { fontSize: 11, fontWeight: 600 } }, '参考图'),
+                ),
                 imageList.length > 0
                   ? h(
                       'div',
@@ -17261,117 +20196,8 @@ window.__ModuleLoader__.load({
             : null,
           h(
             'div',
-            { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-              h(
-                'span',
-                { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                mode === 'edit' ? '修改要求' : 'Prompt',
-              ),
-              h('span', { style: { flex: 1 } }),
-            ),
-            h('textarea', {
-              value: prompt,
-              rows: 6,
-              placeholder:
-                mode === 'edit'
-                  ? '描述怎么改这张参考图…'
-                  : '描述要画的图…（也可以先写需求，点「AI 写/润色」）',
-              style: Object.assign({}, field, { resize: 'vertical', lineHeight: 1.55 }),
-              onChange: (event) => setPrompt(event.target.value),
-            }),
-            // 与本地文生图同一套：风格切换 + AI 写/润色（渐变橙红）+ 规则 + 对话 + 钉住。
-            h(
-              'div',
-              { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-              h(SegmentToggle, {
-                compact: true,
-                style: { flex: 'none' },
-                options: [
-                  { value: 'tags', label: 'SD 标签' },
-                  { value: 'natural', label: '自然语言' },
-                ],
-                value: promptStyle === 'tags' ? 'tags' : 'natural',
-                onChange: setPromptStyle,
-              }),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  disabled: aiBusy,
-                  onClick: aiWrite,
-                  title: 'AI 写 / 润色提示词',
-                  className: 'dshComfyAiBtn',
-                  style: {
-                    flex: '1 1 auto',
-                    minWidth: 0,
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    gap: 5,
-                    padding: '6px 9px',
-                    borderRadius: 8,
-                    fontSize: 12,
-                    fontWeight: 600,
-                    fontFamily: 'inherit',
-                    whiteSpace: 'nowrap',
-                    cursor: aiBusy ? 'default' : 'pointer',
-                  },
-                },
-                h(Icon, { name: 'sparkles', size: 12 }),
-                aiBusy ? '生成中…' : 'AI 写/润色',
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => setRulesOpen(true),
-                  title: '编辑提示词写作规则',
-                  style: {
-                    padding: '3px 8px',
-                    borderRadius: 6,
-                    border: '1px solid var(--dsw-alias-border-l2)',
-                    background: 'transparent',
-                    color: 'var(--dsw-alias-label-secondary)',
-                    fontSize: 10,
-                    fontFamily: 'inherit',
-                    cursor: 'pointer',
-                  },
-                },
-                '规则',
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  onClick: () => setHistoryOpen(true),
-                  title: '查看提示词对话记录',
-                  style: {
-                    padding: '3px 8px',
-                    borderRadius: 6,
-                    border: '1px solid var(--dsw-alias-border-l2)',
-                    background: 'transparent',
-                    color: 'var(--dsw-alias-label-secondary)',
-                    fontSize: 10,
-                    fontFamily: 'inherit',
-                    cursor: 'pointer',
-                  },
-                },
-                '对话',
-              ),
-            ),
-            h('textarea', {
-              value: aiExtra,
-              rows: 2,
-              placeholder: '额外要求（可留空）：想让 AI 怎么改，例如更有电影感、补充材质细节',
-              style: Object.assign({}, field, { resize: 'vertical', lineHeight: 1.5 }),
-              onChange: (event) => setAiExtra(event.target.value),
-            }),
-            aiError
-              ? h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-state-error-primary)' } }, aiError)
-              : null,
+            { style: { display: 'flex', alignItems: 'baseline', gap: 8, margin: '14px 0 2px', paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } },
+            h('span', { style: { fontSize: 11, fontWeight: 600 } }, '参数'),
           ),
           provider === 'minimax'
             ? h(
@@ -17396,22 +20222,6 @@ window.__ModuleLoader__.load({
                 ),
                 h(
                   'label',
-                  { style: label },
-                  '数量（1-9）',
-                  h('input', {
-                    type: 'number',
-                    min: 1,
-                    max: 9,
-                    value: count,
-                    style: field,
-                    onChange: (event) => {
-                      const next = Math.min(Math.max(1, Math.trunc(Number(event.target.value) || 1)), 9)
-                      setCount(next)
-                    },
-                  }),
-                ),
-                h(
-                  'label',
                   { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
                   h('input', {
                     type: 'checkbox',
@@ -17427,27 +20237,6 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   { style: { display: 'flex', flexDirection: 'column', gap: 5 } },
-                  h('span', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } }, '尺寸'),
-                  h(Dropdown, {
-                    title: '尺寸',
-                    value: sizeMode === 'custom' ? 'custom' : size,
-                    options: ['1024x1024', '1536x1024', '1024x1536', 'auto', 'custom'].map((option) => ({
-                      value: option,
-                      label: labelOf('size', option),
-                    })),
-                    onPick: (value) => {
-                      if (value === 'custom') {
-                        setSizeMode('custom')
-                        seedCustomSize()
-                      } else {
-                        setSizeMode('preset')
-                        setSize(value)
-                      }
-                    },
-                    dark: props.night,
-                    menuMinWidth: 200,
-                    triggerStyle: pickerBox,
-                  }),
                   sizeMode === 'custom'
                     ? h(
                         'div',
@@ -17567,24 +20356,13 @@ window.__ModuleLoader__.load({
                       triggerStyle: pickerBox,
                     }),
                   ),
-                  h(
-                    'label',
-                    { style: label },
-                    '数量',
-                    h('input', {
-                      type: 'number',
-                      min: 1,
-                      max: 4,
-                      value: count,
-                      style: field,
-                      onChange: (event) => {
-                        const next = Math.min(Math.max(1, Math.trunc(Number(event.target.value) || 1)), 4)
-                        setCount(next)
-                      },
-                    }),
-                  ),
                 ),
               ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'baseline', gap: 8, margin: '14px 0 2px', paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } },
+            h('span', { style: { fontSize: 11, fontWeight: 600 } }, '接口'),
+          ),
           h(
             'div',
             {
@@ -17592,11 +20370,8 @@ window.__ModuleLoader__.load({
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 6,
-                paddingTop: 8,
-                borderTop: '1px solid var(--dsw-alias-border-l1)',
               },
             },
-            h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } }, '接口设置'),
             // 多站点：每个配置独立保存端点与 key，切换站点等于换一套凭据。
             h(
               'div',
@@ -17666,18 +20441,6 @@ window.__ModuleLoader__.load({
                 '删除',
               ),
             ),
-            h(Dropdown, {
-              title: '选择站点配置',
-              value: activeProfile ? activeProfile.id : '',
-              options: profileList.map((item, index) => ({
-                value: item.id,
-                label: item.name || '站点 ' + (index + 1),
-              })),
-              onPick: (id) => setActiveProfileId(id),
-              dark: props.night,
-              menuMinWidth: 200,
-              triggerStyle: pickerBox,
-            }),
             profileEditOpen
               ? h(
                   'div',
@@ -17823,53 +20586,20 @@ window.__ModuleLoader__.load({
                   modelsBusy ? '获取中…' : '获取列表',
                 ),
               ),
-              // 自绘下拉：原生 datalist 会按输入框当前值过滤候选项，只显示一条，
-              // 看着像"列表载入失败"。有候选时用 Dropdown，没有候选（还没取过列表）
-              // 时退回文本框，保证任何情况下都能手填模型名。
-              modelOptions.length > 0
-                ? h(Dropdown, {
-                    title: '模型（' + modelOptions.length + ' 个可选）',
-                    menuPlacement: 'up',
-                    placeholder: model || (provider === 'minimax' ? 'image-01' : '选择模型'),
-                    value: model || '',
-                    options: (modelOptions.indexOf(model) >= 0 ? modelOptions : [model, ...modelOptions])
-                      .filter(Boolean)
-                      .map((item) => ({ value: item, label: item })),
-                    onPick: (value) => setModel(value),
-                    dark: props.night,
-                    menuMinWidth: 260,
-                    menuAlign: 'right',
-                    triggerStyle: {
-                      minHeight: 0,
-                      boxSizing: 'border-box',
-                      padding: '7px 10px',
-                      borderRadius: 9,
-                      fontSize: 12,
-                      fontFamily: 'inherit',
-                      background: 'var(--dsw-alias-bg-layer-1)',
-                      color: 'var(--dsw-alias-label-primary)',
-                      border: '1px solid var(--dsw-alias-border-l2)',
-                    },
-                  })
-                : h('input', {
-                    value: model || '',
-                    placeholder: provider === 'minimax' ? 'image-01' : 'gpt-image-2.5-flare-c',
-                    style: field,
-                    onChange: (event) => setModel(event.target.value),
-                  }),
               modelsError
                 ? h('div', { style: { fontSize: 10, color: 'var(--dsw-alias-state-error-primary)' } }, modelsError)
                 : null,
             ),
           ),
+          h(
+            'div',
+            { style: { display: 'flex', alignItems: 'baseline', gap: 8, margin: '14px 0 2px', paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' } },
+            h('span', { style: { fontSize: 11, fontWeight: 600 } }, '保存'),
           ),
           h(
             'div',
             {
               style: {
-                marginTop: 8,
-                paddingTop: 8,
-                borderTop: '1px solid var(--dsw-alias-border-l1)',
                 display: 'flex',
                 flexDirection: 'column',
                 gap: 6,
@@ -17907,6 +20637,10 @@ window.__ModuleLoader__.load({
                   '请先设置保存目录（生成的图会存到这里）',
                 ),
           ),
+            ),
+            h(
+              'div',
+              { style: { flex: 'none', padding: '10px 12px', borderTop: '1px solid var(--dsw-alias-border-l1)' } },
           h(
             'button',
             {
@@ -17917,6 +20651,7 @@ window.__ModuleLoader__.load({
               'data-busy': busy ? '1' : null,
               style: {
                 flex: 'none',
+                width: '100%',
                 boxSizing: 'border-box',
                 padding: '10px 14px',
                 borderRadius: 10,
@@ -17933,6 +20668,9 @@ window.__ModuleLoader__.load({
               ? h(JobClock, { since: jobSince, label: '生成中', tone: 'onButton' })
               : '生成',
           ),
+            ),
+          ),
+        ),
           proxyOpen
             ? h(
                 'div',
@@ -18019,7 +20757,7 @@ window.__ModuleLoader__.load({
                             borderRadius: 7,
                             border: '1px solid ' + (proxyOn ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-border-l2)'),
                             background: proxyOn ? 'var(--dsw-alias-state-business-primary)' : 'var(--dsw-alias-bg-layer-2)',
-                            color: proxyOn ? '#ffffff' : 'var(--dsw-alias-label-secondary)',
+                            color: proxyOn ? 'var(--dshcomfy-on-brand, #ffffff)' : 'var(--dsw-alias-label-secondary)',
                             fontSize: 11,
                             fontFamily: 'inherit',
                             cursor: 'pointer',
@@ -18092,7 +20830,7 @@ window.__ModuleLoader__.load({
                               color: proxyTest.busy
                                 ? 'var(--dsw-alias-label-secondary)'
                                 : proxyTest.ok
-                                  ? '#22c55e'
+                                  ? 'var(--dsw-alias-state-success-primary)'
                                   : 'var(--dsw-alias-state-error-primary)',
                             },
                           },
@@ -18130,134 +20868,6 @@ window.__ModuleLoader__.load({
         }),
         h(PromptRulesDialog, { open: rulesOpen, onClose: () => setRulesOpen(false) }),
           h(PromptHistoryDialog, { open: historyOpen, onClose: () => setHistoryOpen(false) }),
-          error || job.error
-            ? h(
-                'div',
-                { style: { fontSize: 11, color: 'var(--dsw-alias-state-error-primary)', lineHeight: 1.5 } },
-                error || job.error,
-              )
-            : null,
-        ),
-        h(
-          'div',
-          {
-            style: {
-              flex: 1,
-              minWidth: 0,
-              display: 'flex',
-              flexDirection: 'column',
-              alignItems: 'center',
-              justifyContent: 'center',
-              gap: 10,
-              padding: 16,
-              borderRadius: 14,
-              border: '1px solid var(--dsw-alias-border-l2)',
-              background: 'var(--dsw-alias-bg-layer-1)',
-              overflow: 'auto',
-            },
-          },
-          stageImages.length > 0
-            ? h(
-                'div',
-                {
-                  style: {
-                    flex: 1,
-                    minWidth: 0,
-                    position: 'relative',
-                    display: 'flex',
-                    borderRadius: 14,
-                    border: '1px solid var(--dsw-alias-border-l2)',
-                    overflow: 'hidden',
-                  },
-                },
-                // 生成中的浮卡：与侧边栏相册那条同款（脉动点 + 文案 + 秒数），
-                // 流式中间图直接显示在卡片里，越到后面越清晰。
-                busy
-                  ? h(
-                      'div',
-                      {
-                        style: {
-                          position: 'absolute',
-                          top: 12,
-                          left: 12,
-                          zIndex: 8,
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 8,
-                          maxWidth: 'calc(100% - 24px)',
-                          padding: '6px 10px',
-                          borderRadius: 10,
-                          border: '1px solid var(--dsw-alias-border-l2)',
-                          background: 'var(--dsw-alias-bg-base)',
-                          boxShadow: '0 10px 26px rgba(0, 0, 0, 0.32)',
-                          animation: 'dshComfyPanelIn 180ms cubic-bezier(.23, 1, .32, 1) both',
-                        },
-                      },
-                      h(JobClock, {
-                        since: jobSince,
-                        label: '正在生成',
-                        detail: remoteProgress
-                          ? '中间图 ' + (remoteProgress.index + 1) + '/' + count
-                          : '等待第一张…',
-                      }),
-                      remoteProgress
-                        ? h('img', {
-                            src: 'data:image/png;base64,' + remoteProgress.b64,
-                            alt: '',
-                            title: '第 ' + (remoteProgress.index + 1) + ' 张中间图',
-                            style: {
-                              width: 64,
-                              height: 64,
-                              borderRadius: 6,
-                              objectFit: 'cover',
-                              border: '1px solid var(--dsw-alias-border-l2)',
-                              flex: 'none',
-                              animation: 'dshComfyViewerFadeIn 180ms ease-out both',
-                            },
-                          })
-                        : null,
-                    )
-                  : null,
-                h(ImageViewer, {
-                  // 和本地文生图同一套嵌入式查看器：选中的大图 + 未选中的缩略图条。
-                  // 新图落盘后列表首位会变，用首个文件名当 key：重挂载即自动切到新图。
-                  key: 'remote-' + (stageImages[0] ? stageImages[0].filename : 'none') + '-' + stageImages.length,
-                  embedded: true,
-                  theme: props.night ? 'dark' : 'light',
-                  images: stageImages,
-                  startIndex: 0,
-                  filename: stageImages[0] ? stageImages[0].filename : '',
-                  onClose: () => {},
-                }),
-              )
-            : h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    gap: 8,
-                    color: 'var(--dsw-alias-label-secondary)',
-                  },
-                },
-                h(Icon, { name: 'images', size: 34 }),
-                busy
-                  ? h(JobClock, {
-                      since: jobSince,
-                      label: '正在生成',
-                      detail: remoteProgress ? '中间图 ' + (remoteProgress.index + 1) + '/' + count : '',
-                    })
-                  : h('div', { style: { fontSize: 12 } }, saveDir ? '这个目录里还没有图' : '先在左侧选择保存目录'),
-                savedError
-                  ? h(
-                      'div',
-                      { style: { fontSize: 10, color: 'var(--dsw-alias-state-error-primary)', maxWidth: 320, textAlign: 'center', lineHeight: 1.5 } },
-                      '相册读取失败：' + savedError + (savedError.includes('fetch failed') ? '（ComfyUI 可能没启动）' : ''),
-                    )
-                  : null,
-              )
-        ),
       )
     }
 
@@ -20029,15 +22639,56 @@ window.__ModuleLoader__.load({
       /** Prompt id this workspace submitted; its result becomes the new reference. */
       const pendingJobRef = useRef('')
       const [referenceUrl, setReferenceUrl] = useState('')
+      const [referenceSource, setReferenceSource] = useState('none')
+      const [referenceJobId, setReferenceJobId] = useState('')
+      const [referenceGeneratedAt, setReferenceGeneratedAt] = useState(null)
       const [referenceOptions, setReferenceOptions] = useState([])
       const [referenceOpacity, setReferenceOpacity] = useState(55)
       const [negative, setNegative] = useState('')
       const [polishMode, setPolishMode] = useState('single')
       const [polishInstruction, setPolishInstruction] = useState('')
       const [polishChatOpen, setPolishChatOpen] = useState(false)
+      const importDialog = useDialogPresence(importOpen)
+      const polishChatDialog = useDialogPresence(polishChatOpen)
       const [polishEffort, setPolishEffort] = usePref('workspacePolishEffort')
       const [promptWriteProvider, setPromptWriteProvider] = usePref('promptWriteProvider')
       const [promptWriteModel, setPromptWriteModel] = usePref('promptWriteModel')
+      const [visionImage, setVisionImage] = useState(null)
+      const [visionError, setVisionError] = useState('')
+      const [reviewPreparing, setReviewPreparing] = useState(false)
+      const [reviewError, setReviewError] = useState('')
+      // Agent collaboration uses persisted workbench-level permissions.
+      const [collabAccess, setCollabAccess] = useState(() => mossCollabRuntime.access)
+      const [collabAllowGenerate, setCollabAllowGenerate] = useState(() => mossCollabRuntime.allowGenerate === true)
+      const [collabState, setCollabState] = useState(() => mossCollabRuntime.connection)
+      const [agentNotice, setAgentNotice] = useState(() => mossCollabRuntime.notice)
+      const [agentFlash, setAgentFlash] = useState(() => mossCollabRuntime.flash)
+      const [summaryFocused, setSummaryFocused] = useState(false)
+      const [negativeFocused, setNegativeFocused] = useState(false)
+      const collabInstanceRef = useRef(mossCollabRuntime.instanceId)
+      const collabLoadRef = useRef(mossCollabRuntime.loadGeneration)
+      const collabOutboxRef = useRef(mossCollabRuntime.outbox)
+      const collabSeenRef = useRef(mossCollabRuntime.seen)
+      const collabAuthRef = useRef({})
+      const collabLatestRef = useRef({})
+      const collabExecutorRef = useRef(null)
+      const collabUndoRef = useRef(mossCollabRuntime.undoStack)
+      const summaryFocusedRef = useRef(false)
+      const negativeFocusedRef = useRef(false)
+      const polishBusyRef = useRef(false)
+      const visionInputRef = useRef(null)
+      const [mossPromptPresets, setMossPromptPresets] = usePref('mossPromptPresets')
+      const [mossPresetActiveId, setMossPresetActiveId] = usePref('mossPresetActiveId')
+      const [mossPresetEnabled, setMossPresetEnabled] = usePref('mossPresetEnabled')
+      const [presetDialogOpen, setPresetDialogOpen] = useState(false)
+      const mossPresets = cleanMossPresetList(mossPromptPresets)
+      const activeMossPreset = mossPresets.find((item) => item.id === mossPresetActiveId) || null
+      const mossPresetHasText = Boolean(
+        activeMossPreset && (String(activeMossPreset.positive || '').trim() || String(activeMossPreset.negative || '').trim()),
+      )
+      const mossPresetApplied = Boolean(activeMossPreset && mossPresetEnabled && mossPresetHasText)
+      const effectiveSummary = appendPresetText(summary, mossPresetApplied ? activeMossPreset.positive : '')
+      const effectiveNegative = appendPresetText(negative, mossPresetApplied ? activeMossPreset.negative : '')
       const [snapshotOpen, setSnapshotOpen] = useState(false)
       const [snapshots, setSnapshots] = useState(() => loadSnapshotList())
       // The polish run lives at module scope: switching panels must not stop the
@@ -20070,8 +22721,29 @@ window.__ModuleLoader__.load({
         apply()
         return polishStore.subscribe(apply)
       }, [])
-      const polishBusy = polish.status === 'running'
+      const polishBusy = polish.status === 'running' || reviewPreparing
+      const reviewBusy = reviewPreparing || (polishBusy && polish.operation === 'review')
       const polishResult = polish.result
+      const polishCanApply = Boolean(
+        polishResult &&
+          !polishResult.applied &&
+          (!polishResult.review || Boolean(polishResult.summary || (polishResult.items && polishResult.items.length > 0))),
+      )
+      const reviewUnavailableReason = !referenceUrl
+        ? '舞台上还没有生成图：先快速生成，或在参考里选一张图'
+        : polishMode === 'single' && (selected === null || !boxes[selected])
+          ? '选中一个画框后，可以检查它的描述；不选可切到「仅整图」检查整图描述'
+          : (polishMode === 'board' || polishMode === 'all') && boxes.length === 0
+            ? '画布上还没有画框，无法按当前模式检查'
+            : ''
+      useEffect(() => {
+        if (!agentFlash) return undefined
+        const timer = setTimeout(() => {
+          mossCollabRuntime.flash = null
+          setAgentFlash(null)
+        }, 4200)
+        return () => clearTimeout(timer)
+      }, [agentFlash])
       const polishMsg = polish.message
       const polishHistory = polish.history
       // Reasoning tiers are per model: offer the ones the picked route actually
@@ -20094,6 +22766,12 @@ window.__ModuleLoader__.load({
         )
       })()
       const [panelWidth, setPanelWidthPref] = usePref('workspacePanelWidth')
+      const [collapsedSectionsRaw, setCollapsedSections] = usePref('workspaceCollapsedSections')
+      const collapsedSections =
+        collapsedSectionsRaw && typeof collapsedSectionsRaw === 'object' ? collapsedSectionsRaw : {}
+      const sectionOpen = (id) => !collapsedSections[id]
+      const toggleSection = (id) =>
+        setCollapsedSections(Object.assign({}, collapsedSections, { [id]: !collapsedSections[id] }))
       const [livePanelWidth, setLivePanelWidth] = useState(null)
       const panelDragRef = useRef(null)
       const [zoom, setZoom] = useState(1)
@@ -20162,12 +22840,14 @@ window.__ModuleLoader__.load({
             if (!alive || !data) return
             const options = []
             const metaByUrl = {}
+            const seenUrls = new Set()
             for (const item of data.items || []) {
               for (const image of item.images || []) {
-                if (image && image.url) {
-                  options.push({ url: image.url, label: image.filename || image.url })
-                  metaByUrl[image.url] = item.meta || null
-                }
+                const url = image && typeof image.url === 'string' ? image.url : ''
+                if (!url || seenUrls.has(url)) continue
+                seenUrls.add(url)
+                options.push({ url, label: image.filename || url })
+                metaByUrl[url] = item.meta || null
               }
             }
             setReferenceOptions(options)
@@ -20243,6 +22923,17 @@ window.__ModuleLoader__.load({
             setGuides(Array.isArray(stored && stored.guides) ? stored.guides.map(normalizeGuide).filter(Boolean) : [])
             // Whatever picture was being traced comes back with the draft.
             setReferenceUrl(stored && typeof stored.referenceUrl === 'string' ? stored.referenceUrl : '')
+            setReferenceSource(
+              stored && typeof stored.referenceSource === 'string' && stored.referenceUrl
+                ? stored.referenceSource
+                : stored && stored.referenceUrl
+                  ? 'unknown'
+                  : 'none',
+            )
+            setReferenceJobId(stored && typeof stored.referenceJobId === 'string' ? stored.referenceJobId : '')
+            setReferenceGeneratedAt(
+              stored && Number.isFinite(Number(stored.referenceGeneratedAt)) ? Number(stored.referenceGeneratedAt) : null,
+            )
             setReferenceOpacity(
               stored && typeof stored.referenceOpacity === 'number' ? clamp(stored.referenceOpacity, 0, 100) : 55,
             )
@@ -20272,12 +22963,15 @@ window.__ModuleLoader__.load({
             boxes,
             guides,
             referenceUrl,
+            referenceSource,
+            referenceJobId,
+            referenceGeneratedAt,
             referenceOpacity,
             negative,
           }, WORKSPACE_DRAFT_PREFIX)
         }, 400)
         return () => clearTimeout(timer)
-      }, [file, dirty, size, ratio, megapixels, multiple, summary, boxes, guides, referenceUrl, referenceOpacity, negative])
+      }, [file, dirty, size, ratio, megapixels, multiple, summary, boxes, guides, referenceUrl, referenceSource, referenceJobId, referenceGeneratedAt, referenceOpacity, negative])
 
       useEffect(() => jobStore.subscribe(() => setJob(jobStore.get())), [])
 
@@ -20360,6 +23054,9 @@ window.__ModuleLoader__.load({
         if (!job.id || pendingJobRef.current !== job.id) return
         pendingJobRef.current = ''
         setReferenceUrl(job.imageUrl)
+        setReferenceSource('generated')
+        setReferenceJobId(String(job.id || ''))
+        setReferenceGeneratedAt(Date.now())
         setDirty(true)
       }, [job])
 
@@ -20480,30 +23177,15 @@ window.__ModuleLoader__.load({
       }
       const cancelEdit = () => setEditing(null)
       const applyResolution = (nextRatio, nextMegapixels) => {
-        const target = resolveSize(nextRatio, nextMegapixels, multiple)
-        if (target.width === size.width && target.height === size.height) {
+        const scaled = collabScaleCanvasLayout({ size, boxes, guides }, nextRatio, nextMegapixels, multiple)
+        if (!scaled.resized) {
           setRatio(nextRatio)
           setMegapixels(nextMegapixels)
           return
         }
-        const sx = target.width / Math.max(1, size.width)
-        const sy = target.height / Math.max(1, size.height)
-        setBoxes((current) =>
-          current.map((box) => ({
-            ...box,
-            x: Math.round(clamp(box.x * sx, 0, Math.max(0, target.width - 1))),
-            y: Math.round(clamp(box.y * sy, 0, Math.max(0, target.height - 1))),
-            width: Math.max(8, Math.round(box.width * sx)),
-            height: Math.max(8, Math.round(box.height * sy)),
-          })),
-        )
-        setGuides((current) =>
-          current.map((guide) => ({
-            ...guide,
-            pos: Math.round(guide.pos * (guide.axis === 'h' ? sy : sx)),
-          })),
-        )
-        setSize(target)
+        setBoxes(scaled.boxes)
+        setGuides(scaled.guides)
+        setSize(scaled.size)
         setRatio(nextRatio)
         setMegapixels(nextMegapixels)
         setDirty(true)
@@ -20615,14 +23297,17 @@ window.__ModuleLoader__.load({
 
       const runPolishNow = () => {
         const instruction = polishInstruction.trim()
-        const mode = polishMode === 'board' || polishMode === 'all' ? polishMode : 'single'
+        const mode =
+          polishMode === 'summary' || polishMode === 'board' || polishMode === 'all' ? polishMode : 'single'
         const selectedBox = selected !== null && boxes[selected] ? boxes[selected] : null
         const describe = (box) => {
           const meta = box.metadata || {}
           return meta.type === 'text' ? String(meta.text || '') : String(meta.desc || '')
         }
         const targets =
-          mode !== 'single'
+          mode === 'summary'
+            ? []
+            : mode !== 'single'
             ? boxes.map((box, index) => ({
                 id: String(index),
                 kind: (box.metadata || {}).type === 'text' ? 'text' : 'obj',
@@ -20650,8 +23335,166 @@ window.__ModuleLoader__.load({
         })
       }
 
+      const pickVisionImage = async (event) => {
+        const file = event.target && event.target.files && event.target.files[0]
+        event.target.value = ''
+        if (!file) return
+        setVisionError('')
+        try {
+          const prepared = await prepareVisionImage(file)
+          setVisionImage(prepared)
+        } catch (error) {
+          setVisionError(String((error && error.message) || error))
+        }
+      }
+
+      const runImagePromptNow = () => {
+        if (!visionImage) {
+          setVisionError('先上传参考图')
+          return
+        }
+        const target = polishMode === 'single' ? 'single' : 'summary'
+        const selectedBox = selected !== null && boxes[selected] ? boxes[selected] : null
+        if (target === 'single' && !selectedBox) {
+          setVisionError('先选中一个要写入的画框')
+          return
+        }
+        const meta = selectedBox ? selectedBox.metadata || {} : {}
+        const targets =
+          target === 'single'
+            ? [
+                {
+                  id: String(selected),
+                  kind: meta.type === 'text' ? 'text' : 'obj',
+                  text: meta.type === 'text' ? String(meta.text || '') : String(meta.desc || ''),
+                },
+              ]
+            : []
+        setVisionError('')
+        polishStore.start({
+          mode: 'image',
+          instruction: polishInstruction.trim(),
+          targets,
+          summary,
+          image: visionImage,
+          imageTarget: target,
+          history: polishHistory,
+          effort: polishEffort,
+          provider: promptWriteProvider,
+          model: promptWriteModel,
+          key: polishKey,
+        })
+      }
+
+      const runStageReviewNow = async () => {
+        if (reviewPreparing || polishBusy) return
+        const scope =
+          polishMode === 'summary' || polishMode === 'board' || polishMode === 'all' ? polishMode : 'single'
+        const selectedBox = selected !== null && boxes[selected] ? boxes[selected] : null
+        const describe = (box) => {
+          const meta = (box && box.metadata) || {}
+          return meta.type === 'text' ? String(meta.text || '') : String(meta.desc || '')
+        }
+        if (!referenceUrl) {
+          setReviewError('舞台上还没有生成图：先快速生成，或在参考里选一张图')
+          return
+        }
+        if (scope === 'single' && !selectedBox) {
+          setReviewError('先在舞台或画框列表里选中一个画框，再检查它的描述')
+          return
+        }
+        if ((scope === 'board' || scope === 'all') && boxes.length === 0) {
+          setReviewError('画布上还没有画框，无法按当前模式检查')
+          return
+        }
+        const targets =
+          scope === 'summary'
+            ? []
+            : scope === 'single'
+              ? [
+                  {
+                    id: String(selected),
+                    kind: (selectedBox.metadata || {}).type === 'text' ? 'text' : 'obj',
+                    text: describe(selectedBox),
+                  },
+                ]
+              : boxes.map((box, index) => ({
+                  id: String(index),
+                  kind: (box.metadata || {}).type === 'text' ? 'text' : 'obj',
+                  text: describe(box),
+                }))
+        const baseline = {
+          scope,
+          referenceUrl,
+          summary: String(summary || ''),
+          items: targets.map((target) => ({ id: target.id, text: target.text })),
+        }
+        setReviewError('')
+        setReviewPreparing(true)
+        try {
+          const prepared = await prepareStageVisionImage(referenceUrl)
+          let imageCrop = null
+          if (scope === 'single' && selectedBox) {
+            try {
+              imageCrop = await cropStageVisionImage(prepared, selectedBox, { width: size.width, height: size.height })
+            } catch {
+              // The full overview still lets the model review; the crop is an enhancement.
+            }
+          }
+          polishStore.start({
+            mode: 'review',
+            reviewScope: scope,
+            instruction: polishInstruction.trim(),
+            targets,
+            summary,
+            image: prepared,
+            imageCrop,
+            reviewBaseline: baseline,
+            fixedPositive: mossPresetApplied ? activeMossPreset.positive : '',
+            fixedNegative: mossPresetApplied ? activeMossPreset.negative : '',
+            negative,
+            history: polishHistory,
+            effort: polishEffort,
+            provider: promptWriteProvider,
+            model: promptWriteModel,
+            key: polishKey,
+          })
+        } catch (error) {
+          setReviewError(String((error && error.message) || error))
+        } finally {
+          setReviewPreparing(false)
+        }
+      }
+
       const applyPolish = () => {
         if (!polishResult) return
+        if (polishResult.review) {
+          const baseline = polishResult.baseline || {}
+          let stale = Boolean(baseline.referenceUrl && baseline.referenceUrl !== referenceUrl)
+          if (!stale && polishResult.summary && String(summary || '') !== String(baseline.summary || '')) stale = true
+          if (!stale && polishResult.items) {
+            const before = new Map(
+              (Array.isArray(baseline.items) ? baseline.items : []).map((item) => [String(item.id), String(item.text || '')]),
+            )
+            for (const item of polishResult.items) {
+              const box = boxes[Number(item.id)]
+              if (!box || !before.has(String(item.id))) {
+                stale = true
+                break
+              }
+              const meta = box.metadata || {}
+              const now = meta.type === 'text' ? String(meta.text || '') : String(meta.desc || '')
+              if (now !== before.get(String(item.id))) {
+                stale = true
+                break
+              }
+            }
+          }
+          if (stale) {
+            polishStore.setMessage('舞台图或画板在检查后已变化，建议已过期；请重新检查')
+            return
+          }
+        }
         if (polishResult.items) {
           const items = polishResult.items
           const matched = boxes.filter((box, index) => items.some((item) => item.id === String(index))).length
@@ -20668,7 +23511,40 @@ window.__ModuleLoader__.load({
           setDirty(true)
           const wroteSummary = Boolean(polishResult.summary)
           if (wroteSummary) setSummary(polishResult.summary)
-          polishStore.setMessage('已写入 ' + matched + ' 个框' + (wroteSummary ? '和整图描述' : ''))
+          polishStore.setMessage(
+            (polishResult.review ? '已应用建议：' : '已写入 ') +
+              matched +
+              ' 个框' +
+              (wroteSummary ? (polishResult.review ? '并写入整图描述' : '和整图描述') : ''),
+          )
+          if (polishResult.review) polishStore.markApplied()
+          return
+        }
+        if (polishResult.summary) {
+          setSummary(polishResult.summary)
+          setDirty(true)
+          polishStore.setMessage(polishResult.review ? '已应用建议：写入整图描述' : '已写入整图描述')
+          if (polishResult.review) polishStore.markApplied()
+          return
+        }
+        if (polishResult.target === 'summary') {
+          setSummary(polishResult.text)
+          setDirty(true)
+          polishStore.setMessage('已把看图写词结果写入整图描述')
+          return
+        }
+        if (polishResult.target === 'single') {
+          const targetIndex = Number(polishResult.targetId)
+          const targetBox = Number.isInteger(targetIndex) ? boxes[targetIndex] : null
+          if (!targetBox) {
+            polishStore.setMessage('原画框已不存在，结果未写入')
+            return
+          }
+          const meta = targetBox.metadata || {}
+          changeBox(targetIndex, {
+            metadata: Object.assign({}, meta, meta.type === 'text' ? { text: polishResult.text } : { desc: polishResult.text }),
+          })
+          polishStore.setMessage('已把看图写词结果写入原选中画框')
           return
         }
         if (selected === null) {
@@ -20687,6 +23563,1190 @@ window.__ModuleLoader__.load({
       const clearPolishChat = () => {
         polishStore.clear(polishKey)
       }
+
+      // ---- MOSS workbench <-> session agent collaboration (v1) -----------------
+      mossCollabRuntime.publisher = {
+        state: setCollabState,
+        notice: setAgentNotice,
+        flash: setAgentFlash,
+        models: setCanvasModels,
+        generationStage: (done) => {
+          setReferenceUrl(done.imageUrl)
+          setReferenceSource('generated')
+          setReferenceJobId(String(done.promptId || ''))
+          setReferenceGeneratedAt(done.generatedAt || Date.now())
+          setDirty(true)
+          setStatus('生成完成')
+        },
+      }
+      mossCollabRuntime.latestRef = collabLatestRef
+      mossCollabRuntime.authRef = collabAuthRef
+      mossCollabRuntime.draftWriter = persistCollabDraftNow
+      collabLatestRef.current = {
+        instanceId: collabInstanceRef.current,
+        file: file || '',
+        loadGeneration: collabLoadRef.current,
+        summary,
+        negative,
+        boxes,
+        guides,
+        size,
+        ratio,
+        megapixels,
+        multiple,
+        ratioOptions,
+        selected,
+        referenceUrl,
+        referenceOpacity,
+        referenceSource,
+        referenceJobId,
+        referenceGeneratedAt,
+        canvasModels,
+        mossPromptPresets,
+        mossPresetActiveId,
+        mossPresetEnabled,
+        activePreset: activeMossPreset,
+        mossPresetApplied,
+        effectiveSummary,
+        effectiveNegative,
+        polishBusy,
+        summaryFocused,
+        negativeFocused,
+        boxEditing: editing !== null,
+        assistant: {
+          provider: promptWriteProvider || '',
+          model: promptWriteModel || '',
+          effort: polishEffort || '',
+        },
+      }
+      collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+      summaryFocusedRef.current = summaryFocused
+      negativeFocusedRef.current = negativeFocused
+      polishBusyRef.current = polishBusy
+      collabAuthRef.current = {
+        instanceId: collabInstanceRef.current,
+        sessionId: mossCollabRuntime.sessionId,
+        access: collabAccess,
+        allowGenerate: collabAccess === 'write' && collabAllowGenerate === true,
+        workflowFile: file || '',
+        loadGeneration: collabLoadRef.current,
+      }
+      // Publish after React commits the latest workbench state. The sidebar
+      // mirror is a projection only; it never writes back into this draft.
+      useEffect(() => {
+        mossMirrorStore.publish(collabLatestRef.current)
+      })
+
+      function collabReadResult(args) {
+        const latest = collabLatestRef.current
+        const expanded = new Set()
+        for (const part of args.parts || []) {
+          if (part === 'prompts') {
+            for (const leaf of ['prompt.summary', 'prompt.negative', 'prompt.boxes', 'prompt.preset']) expanded.add(leaf)
+          } else if (part === 'settings') {
+            expanded.add('settings.generation')
+            expanded.add('settings.assistant')
+          } else if (part === 'all') {
+            expanded.add('stage')
+            for (const leaf of ['canvas', 'prompt.summary', 'prompt.negative', 'prompt.boxes', 'prompt.preset', 'settings.generation', 'settings.assistant']) {
+              expanded.add(leaf)
+            }
+          } else {
+            expanded.add(part)
+          }
+        }
+        const result = {
+          ok: true,
+          instanceId: latest.instanceId,
+          workflowFile: latest.file,
+          loadGeneration: latest.loadGeneration,
+          revision: latest.revision,
+          parts: [...expanded],
+        }
+        const summaryVersion = collabFieldVersion('summary', latest.summary)
+        const negativeVersion = collabFieldVersion('negative', latest.negative)
+        if (expanded.has('stage')) {
+          result.stage = {
+            present: Boolean(latest.referenceUrl),
+            referenceUrl: latest.referenceUrl || '',
+            source: latest.referenceUrl ? latest.referenceSource || 'unknown' : 'none',
+            jobId: latest.referenceJobId || '',
+            generatedAt: latest.referenceGeneratedAt || null,
+          }
+        }
+        if (expanded.has('canvas')) {
+          const ratioChoices = collabRatioChoices(latest.ratioOptions)
+          result.canvas = {
+            width: latest.size.width,
+            height: latest.size.height,
+            ratio: collabRatioId(latest.ratio),
+            ratioLabel: latest.ratio || '',
+            megapixels: latest.megapixels,
+            multiple: latest.multiple,
+            availableRatios: ratioChoices.map((choice) => choice.id),
+            availableRatioLabels: ratioChoices.map((choice) => choice.label),
+            boxCount: (latest.boxes || []).length,
+            guideCount: (latest.guides || []).length,
+            note: 'ratio / availableRatios 是稳定的纯比例标识（如 "3:4"）；ratioLabel / availableRatioLabels 是界面显示名。update_canvas 的 ratio 只接受 availableRatios 中的纯标识；实际宽高由比例、MP 与工作流 multiple 网格计算。',
+          }
+        }
+        if (expanded.has('prompt.summary')) {
+          result['prompt.summary'] = {
+            field: 'summary',
+            version: summaryVersion,
+            text: latest.summary,
+            effectiveText: latest.effectiveSummary,
+            presetApplied: latest.mossPresetApplied,
+          }
+        }
+        if (expanded.has('prompt.negative')) {
+          result['prompt.negative'] = {
+            field: 'negative',
+            version: negativeVersion,
+            text: latest.negative,
+            effectiveText: latest.effectiveNegative,
+            presetApplied: latest.mossPresetApplied,
+          }
+        }
+        if (expanded.has('prompt.boxes')) {
+          result['prompt.boxes'] = collabBoxViews(latest.boxes)
+          result.boxesNote = 'index 是当前数组顺序（不是稳定 id），从 1 开始；修改请用 moss_workbench_update_boxes 并以本次 revision 的 index 为准。kind: object/character 用 desc 描述，text 用 text 写可见文字（desc 为可选图注）。object/character 的 text 主标签是 desc 的别名；更新时请使用 desc、text、rotation、palette 字段。'
+        }
+        if (expanded.has('prompt.preset')) {
+          const preset = latest.activePreset
+          result['prompt.preset'] = {
+            enabled: latest.mossPresetEnabled !== false,
+            activeId: preset ? String(preset.id || '') : '',
+            name: preset ? String(preset.name || '') : '',
+            positive: preset ? String(preset.positive || '') : '',
+            negative: preset ? String(preset.negative || '') : '',
+            applied: Boolean(latest.mossPresetApplied),
+            note: '预设是生成时追加的只读固定词，不属于可编辑正文，请勿重复写入 text。',
+          }
+        }
+        if (expanded.has('prompt.outline')) {
+          result['prompt.outline'] = {
+            summary: {
+              version: summaryVersion,
+              chars: String(latest.summary || '').length,
+              paragraphs: collabPromptBlocks('summary', latest.summary),
+            },
+            negative: {
+              version: negativeVersion,
+              chars: String(latest.negative || '').length,
+              paragraphs: collabPromptBlocks('negative', latest.negative),
+            },
+            note: '段落按原文空行派生，仅在当前 revision 内有效；读取全文请用 prompt.blocks 并传 blockKeys。',
+          }
+        }
+        if (expanded.has('prompt.blocks')) {
+          const blocks = [
+            ...collabPromptBlocks('summary', latest.summary),
+            ...collabPromptBlocks('negative', latest.negative),
+          ]
+          const wanted = new Set(args.blockKeys || [])
+          const found = []
+          for (const key of wanted) {
+            const block = blocks.find((entry) => entry.key === key)
+            if (!block) continue
+            const source = block.field === 'summary' ? latest.summary : latest.negative
+            found.push({ ...block, text: String(source || '').slice(block.start, block.end) })
+          }
+          result['prompt.blocks'] = {
+            blocks: found,
+            missing: [...wanted].filter((key) => !found.some((block) => block.key === key)),
+            summaryVersion,
+            negativeVersion,
+          }
+        }
+        if (expanded.has('prompt.search')) {
+          const query = String(args.query || '').trim()
+          const hits = query
+            ? [...collabFindText('summary', latest.summary, query, 20), ...collabFindText('negative', latest.negative, query, 20)].slice(0, 20)
+            : []
+          result['prompt.search'] = { query, hits, truncated: hits.length >= 20, summaryVersion, negativeVersion }
+        }
+        if (expanded.has('settings.generation')) {
+          const models = latest.canvasModels || {}
+          const sampling = models.sampling || {}
+          result['settings.generation'] = {
+            version: collabSettingsVersion(models),
+            scope: 'global MOSS workbench preference (shared across workflows and comic canvas fallback); not per-workflow',
+            models: {
+              unet: models.unet || '',
+              clip: models.clip || '',
+              vae: models.vae || '',
+              loras: Array.isArray(models.loras) ? models.loras : [],
+            },
+            sampling: {
+              steps: sampling.steps,
+              cfg: sampling.cfg,
+              sampler: sampling.sampler,
+              scheduler: sampling.scheduler,
+              seed: sampling.seed,
+              seedMode: sampling.seedMode,
+            },
+            writableSamplingKeys: ['steps', 'cfg', 'sampler', 'scheduler', 'seedMode', 'seed'],
+            writableModelKeys: ['unet', 'clip', 'vae', 'loras'],
+            note: 'sampling 与 models 都可通过 moss_workbench_update_settings 的 changes 调整；loras 是完整有序数组，每项 {name,strength}，最多4项、强度0–2，传空数组清空。调整不触发生图。seedMode=fixed 时 sampling.seed 是生成会使用的种子；seedMode=random 时 sampling.seed 只是界面当前显示值，下一次生图会重新抽 seed，实际种子以生成回执 resolvedSeed 为准。',
+          }
+        }
+        if (expanded.has('settings.assistant')) {
+          result['settings.assistant'] = {
+            provider: latest.assistant.provider,
+            model: latest.assistant.model,
+            effort: latest.assistant.effort,
+            note: '空 provider/model 表示跟随 DSH 当前会话模型；此项只读。',
+          }
+        }
+        return result
+      }
+
+      const publishAgentNotice = (next) => mossCollabRuntime.setNotice(next)
+      const publishAgentFlash = (next) => mossCollabRuntime.setFlash(next)
+      function persistCollabDraftNow(latest) {
+        if (!latest || !latest.file) return { attempted: false, written: false, readBack: false, saved: false }
+        let written = false
+        try {
+          written = writeDraft(latest.file, {
+            width: latest.size.width,
+            height: latest.size.height,
+            ratio: latest.ratio,
+            megapixels: latest.megapixels,
+            multiple: latest.multiple,
+            summary: latest.summary,
+            boxes: latest.boxes,
+            guides: latest.guides || [],
+            referenceUrl: latest.referenceUrl,
+            referenceSource: latest.referenceSource,
+            referenceJobId: latest.referenceJobId,
+            referenceGeneratedAt: latest.referenceGeneratedAt,
+            referenceOpacity: latest.referenceOpacity,
+            negative: latest.negative,
+          }, WORKSPACE_DRAFT_PREFIX)
+        } catch {
+          // Storage may be unavailable; live mirror still serves reads until reload.
+        }
+        let readBack = false
+        let saved = false
+        try {
+          const draft = readDraft(latest.file, WORKSPACE_DRAFT_PREFIX)
+          readBack = written && !!draft && draft.summary === latest.summary && draft.negative === latest.negative && JSON.stringify(draft.boxes || []) === JSON.stringify(latest.boxes || [])
+          saved = written && readBack
+        } catch {
+          readBack = false
+          saved = false
+        }
+        return { attempted: true, written: written === true, readBack, saved }
+      }
+
+      function refreshCollabText(target) {
+        const preset = target.mossPresetApplied && target.activePreset
+        target.effectiveSummary = appendPresetText(target.summary, preset ? preset.positive : '')
+        target.effectiveNegative = appendPresetText(target.negative, preset ? preset.negative : '')
+      }
+
+      async function collabSettingsOptions() {
+        try {
+          const [modelRes, samplerRes] = await Promise.all([
+            fetch('/plugin/comfy-canvas/model-options', { cache: 'no-store' }),
+            fetch('/plugin/comfy-status/sampler-options', { cache: 'no-store' }),
+          ])
+          const modelOptions = await modelRes.json()
+          const samplerOptions = await samplerRes.json()
+          if (!modelRes.ok || !modelOptions || !modelOptions.ok) throw new Error((modelOptions && modelOptions.error) || 'HTTP ' + modelRes.status)
+          if (!samplerRes.ok || !samplerOptions || !Array.isArray(samplerOptions.samplers) || !Array.isArray(samplerOptions.schedulers)) throw new Error((samplerOptions && samplerOptions.error) || 'HTTP ' + samplerRes.status)
+          return {
+            samplers: samplerOptions.samplers,
+            schedulers: samplerOptions.schedulers,
+            unet: modelOptions.unet || [],
+            clip: modelOptions.clip || [],
+            vae: modelOptions.vae || [],
+            lora: modelOptions.lora || [],
+          }
+        } catch (error) {
+          throw collabError('MODEL_OPTIONS_UNAVAILABLE', '无法取得 ComfyUI 可用模型、LoRA、采样器或调度器列表，未写入：' + String((error && error.message) || error))
+        }
+      }
+
+      function collabBoxPlan(args) {
+        return {
+          add: args.add,
+          update: args.update.map((item) => ({ ...item, index: item.index - 1 })),
+          remove: args.remove.map((index) => index - 1),
+        }
+      }
+
+      // Validation builds a private plan. The only asynchronous work (option
+      // discovery) precedes the final permission, focus and revision checks.
+      function currentPatchTarget(command) {
+        const auth = collabAuthRef.current
+        const target = collabLatestRef.current
+        if (mossCollabRuntime.authRef !== collabAuthRef || mossCollabRuntime.latestRef !== collabLatestRef ||
+            !auth || auth.instanceId !== command.instanceId || auth.sessionId !== command.sessionId ||
+            auth.workflowFile !== command.workflowFile || auth.loadGeneration !== command.loadGeneration ||
+            command.args.instanceId !== target.instanceId || command.instanceId !== target.instanceId) {
+          throw collabError('BINDING_CHANGED', '工作台绑定已变化，整批未写入。')
+        }
+        if (auth.access !== 'write' || mossCollabRuntime.access !== 'write') throw collabError('WRITE_NOT_AUTHORIZED', '写入权限已关闭。')
+        if (target.boxEditing || summaryFocusedRef.current || negativeFocusedRef.current) throw collabError('USER_EDITING', '用户正在编辑，整批未写入。')
+        if (polishBusyRef.current) throw collabError('AI_BUSY', 'AI 润色中，整批未写入。')
+        if (target.revision !== command.args.expectedRevision || target.revision !== collabWorkspaceRevision(target) || target.revision === 'w-invalid') {
+          throw collabError('STALE_REVISION', '画板已变化；请重新读取后再决定，整批未写入。')
+        }
+        if (command.args.changes && command.args.settingsVersion !== collabSettingsVersion(target.canvasModels)) {
+          throw collabError('STALE_SETTINGS', '模型或采样设置已变化，整批未写入。')
+        }
+        return target
+      }
+
+      // A single synchronous mirror update and one undo record. Browser storage
+      // is best effort, just like the individual writes; report each store.
+      function commitCollabPatch(target, patch) {
+        const persistence = {}
+        Object.assign(target, patch)
+        refreshCollabText(target)
+        target.revision = collabWorkspaceRevision(target)
+        if ('summary' in patch) setSummary(patch.summary)
+        if ('negative' in patch) setNegative(patch.negative)
+        if ('boxes' in patch) {
+          setBoxes(patch.boxes)
+          setSelected(null)
+          setEditing(null)
+        }
+        if ('summary' in patch || 'negative' in patch || 'boxes' in patch) {
+          persistence.draftSaved = persistCollabDraftNow(target).saved
+          setDirty(true)
+        }
+        if ('canvasModels' in patch) {
+          canvasModelsRef.current = patch.canvasModels
+          setCanvasModels(patch.canvasModels)
+          try {
+            const written = pluginPrefs.set('workspaceCanvasModels', patch.canvasModels)
+            const stored = JSON.parse(localStorage.getItem(PREF_KEY) || 'null')
+            persistence.persisted = written === true && !!stored && JSON.stringify(stored.workspaceCanvasModels) === JSON.stringify(patch.canvasModels)
+          } catch {
+            persistence.persisted = false
+          }
+        }
+        return persistence
+      }
+
+      async function applyCollabPatch(command) {
+        const args = command.args
+        currentPatchTarget(command)
+        const needsOptions = Object.keys(args.changes || {}).some(key => !['steps', 'cfg', 'seedMode', 'seed'].includes(key))
+        const options = needsOptions ? await collabSettingsOptions() : null
+        const target = currentPatchTarget(command)
+        const patch = {}
+        const fields = [...new Set((args.edits || []).map(edit => edit.field))]
+        if (args.edits) {
+          const { next } = collabApplyPromptEdits(target, args.edits)
+          for (const field of fields) patch[field] = next[field]
+        }
+        let summary
+        if (args.boxes) {
+          const plan = collabBoxPlan(args.boxes)
+          const applied = collabApplyBoxOperations(target.boxes, target.size, plan)
+          patch.boxes = applied.boxes
+          summary = applied.summary
+        }
+        if (args.changes) patch.canvasModels = collabValidateSettingsPatch(target.canvasModels, args.changes, options)
+        const keys = Object.keys(patch)
+        if (!keys.length) throw collabError('NO_CHANGE', '没有要应用的修改。')
+        const before = Object.fromEntries(keys.map(key => [key, target[key]]))
+        const expected = Object.fromEntries(keys.map(key => [key, JSON.stringify(patch[key])]))
+        const afterRevision = collabWorkspaceRevision({ ...target, ...patch })
+        if (afterRevision === target.revision || afterRevision === 'w-invalid') throw collabError('NO_CHANGE', '无法确认新的版本，整批未写入。')
+        const entry = {
+          id: 'undo-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+          kind: 'patch', at: Date.now(), instanceId: target.instanceId, afterRevision,
+          before: JSON.parse(JSON.stringify(before)),
+        }
+        const persistence = commitCollabPatch(target, patch)
+        const actual = collabLatestRef.current
+        const verification = {
+          fieldsMatch: keys.every(key => JSON.stringify(actual[key]) === expected[key]),
+          revisionMatches: actual.revision === afterRevision && collabWorkspaceRevision(actual) === afterRevision,
+        }
+        const verified = verification.fieldsMatch && verification.revisionMatches
+        verification.allPassed = verified
+        const changed = Object.keys(args.changes || {})
+        const lines = []
+        if (fields.length) lines.push('提示词替换 ' + args.edits.length + ' 处。')
+        if (summary) lines.push('画框：新增 ' + summary.added + '，更新 ' + summary.updated + '，删除 ' + summary.removed + '。')
+        if (changed.length) lines.push('全局生成偏好：' + changed.join('、') + '，会影响后续工作流。')
+        const result = {
+          ok: verified, generated: false, verified, verification, persistence,
+          instanceId: actual.instanceId, revision: actual.revision, fields, changed, summary,
+          fieldVersions: Object.fromEntries(fields.map(key => [key, collabFieldVersion(key, actual[key])])),
+          settingsVersion: collabSettingsVersion(actual.canvasModels), boxCount: (actual.boxes || []).length,
+        }
+        if (changed.length) {
+          result.scope = 'global MOSS workbench preference'
+          result.changes = Object.fromEntries(changed.map(key => [key, ['unet', 'clip', 'vae'].includes(key)
+            ? actual.canvasModels[key] : actual.canvasModels.sampling[key]]))
+        }
+        if (!verified) {
+          result.error = { code: 'VERIFY_FAILED', message: '写后校验失败，请读取当前状态核对，不要盲目重复修改。' }
+          lines.push(result.error.message)
+        } else {
+          collabUndoRef.current.push(entry)
+          if (collabUndoRef.current.length > 10) collabUndoRef.current.shift()
+        }
+        if (Object.values(persistence).includes(false)) {
+          result.warning = '内存已修改，但草稿或全局偏好保存失败；刷新前请核对。'
+          lines.push(result.warning)
+        }
+        const title = verified ? 'Agent 已合并修改画板（未生图）' : 'Agent 修改需要核对'
+        publishAgentNotice({ id: entry.id, kind: 'info', title, lines, undoId: verified ? entry.id : null })
+        publishAgentFlash({ id: entry.id, kind: fields.length ? 'prompt' : summary ? 'boxes' : 'settings', fields })
+        setStatus(title)
+        return { ok: true, result }
+      }
+
+
+      async function collabExecuteCommand(command) {
+        try {
+          const latest = collabLatestRef.current
+          const auth = collabAuthRef.current
+          const kind = command && command.kind
+          const args = (command && command.args) || {}
+          if (!auth || auth.access === 'off') throw collabError('COLLAB_CLOSED', 'Agent 协作已关闭。')
+          if (command.instanceId !== auth.instanceId) throw collabError('STALE_INSTANCE', '命令属于旧工作台实例，未执行。')
+          if (command.sessionId !== auth.sessionId) throw collabError('SESSION_MISMATCH', '当前工作台授权的会话已经改变，旧命令未执行。')
+          if (command.workflowFile !== auth.workflowFile) throw collabError('WORKFLOW_CHANGED', '工作流已切换，旧命令未执行。')
+          if (command.loadGeneration !== auth.loadGeneration) throw collabError('PAGE_RELOADED', '工作台已重新加载，旧命令未执行。')
+          if (kind === 'read') {
+            const result = collabReadResult(args)
+            if (result['settings.generation']) {
+              try {
+                const [res, sres] = await Promise.all([
+                  fetch('/plugin/comfy-canvas/model-options', { cache: 'no-store' }),
+                  fetch('/plugin/comfy-status/sampler-options', { cache: 'no-store' }),
+                ])
+                const modelOptions = await res.json()
+                const samplerOptions = await sres.json()
+                result['settings.generation'].available = res.ok && modelOptions && modelOptions.ok
+                  ? {
+                      unet: modelOptions.unet || [],
+                      clip: modelOptions.clip || [],
+                      vae: modelOptions.vae || [],
+                      lora: modelOptions.lora || [],
+                      samplers: sres.ok && samplerOptions && Array.isArray(samplerOptions.samplers) ? samplerOptions.samplers : [],
+                      schedulers: sres.ok && samplerOptions && Array.isArray(samplerOptions.schedulers) ? samplerOptions.schedulers : [],
+                    }
+                  : null
+              } catch {
+                result['settings.generation'].available = null
+              }
+            }
+            return { ok: true, result }
+          }
+          if (kind === 'generate') {
+            if (!auth.allowGenerate) {
+              throw collabError('GENERATION_NOT_AUTHORIZED', '当前工作台未开启 Agent 生图权限。请用户在工作台右侧「Agent 协作」保持「可读写」，并打开「允许 Agent 生图」后才可生成。')
+            }
+            const mode = args.mode === 'current' ? 'current' : 'revision'
+            if (mode === 'current') {
+              if (args.expectedRevision !== undefined) throw collabError('INVALID_ARGS', 'current 模式不接受 expectedRevision。')
+              if (args.instanceId !== undefined && args.instanceId !== latest.instanceId) {
+                throw collabError('STALE_INSTANCE', '提供的 instanceId 不是当前唯一绑定的工作台；不会改用其他实例。请省略 instanceId 使用当前工作台，或重新读取。')
+              }
+            } else if (args.instanceId !== latest.instanceId) throw collabError('STALE_INSTANCE', '请重新读取 instanceId。')
+            // Idempotency is checked before revision: the first accepted
+            // random-seed generation legitimately changes revision by writing
+            // back the drawn seed. Retrying the same request must return the
+            // original task, not a spurious stale-revision error.
+            const replay = mossCollabRuntime.findGenerationByRequestId(args.requestId)
+            if (replay) {
+              const replayMode = replay.mode || 'revision'
+              if (replayMode !== mode || replay.instanceId !== latest.instanceId || (mode === 'revision' && replay.expectedRevision && replay.expectedRevision !== args.expectedRevision)) {
+                throw collabError('REQUEST_ID_CONFLICT', '这个 requestId 已经属于另一个工作台实例、另一份业务请求或另一种生成模式。它不会用于新生成；请核对已有任务，只有确实的新任务才换新 requestId。waitMs 等回执偏好不算新任务。')
+              }
+              return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(replay), idempotentReplay: true } }
+            }
+            if (mode === 'revision' && args.expectedRevision !== latest.revision) {
+              throw collabError('STALE_REVISION', '画板在读取后已经变化，本次没有提交生成。请重新读取相关提示词和 revision，确认后再发起。')
+            }
+            if (polishBusyRef.current) throw collabError('AI_BUSY', 'AI 润色/自查正在进行，暂不提交生成。请完成或取消后再读取最新 revision。')
+            if (mode === 'current' && (summaryFocusedRef.current || negativeFocusedRef.current || editing !== null)) {
+              throw collabError('USER_EDITING', '用户正在编辑提示词或画框文字，当前状态尚未稳定；current 原样生成不会捕获输入中的状态。请等用户结束编辑并失焦后重试，或由用户确认内容后再用 revision 模式。')
+            }
+            // Freeze this exact revision and all inputs before any await. Later
+            // user edits must not affect the submitted task. Random-seed
+            // write-back is applied to the live mirror separately below.
+            const captured = JSON.parse(JSON.stringify(latest))
+            // `runtime` is only the local name inside the mossCollabRuntime
+            // module factory; the component executor must use the module variable.
+            const submitted = await mossCollabRuntime.startGeneration(args.requestId, captured, mode)
+            if (mossCollabRuntime.latestRef && mossCollabRuntime.latestRef.current === latest) {
+              latest.revision = collabWorkspaceRevision(latest)
+            }
+            if (submitted !== null && typeof submitted === 'object' && !Array.isArray(submitted)) return { ok: true, result: submitted }
+            // Defensive: the task was already registered before fetch/submit.
+            // Never turn a successful submission into a missing receipt.
+            const recorded = mossCollabRuntime.findGenerationByRequestId(args.requestId)
+            if (recorded) {
+              return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(recorded), recoveredReceipt: true } }
+            }
+            return {
+              ok: true,
+              result: {
+                ok: false,
+                error: {
+                  code: 'EMPTY_GENERATION_RECEIPT',
+                  message: '没有拿到生图回执，也没有找到对应的本地任务记录。请先读取舞台或查看相册，不要直接重复提交。',
+                },
+              },
+            }
+          }
+          if (kind === 'generation_status') {
+            if (!auth.allowGenerate) throw collabError('GENERATION_NOT_AUTHORIZED', '用户已关闭「允许 Agent 生图」，不能查询该生成任务。')
+            const generation = mossCollabRuntime.findGeneration(args.generationId)
+            if (!generation) throw collabError('GENERATION_NOT_FOUND', '找不到这个 generationId；它可能属于更早的页面加载或已被清理。请核对后不要盲目重发。')
+            return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(generation) } }
+          }
+          if (kind === 'generation_lookup') {
+            if (!auth.allowGenerate) throw collabError('GENERATION_NOT_AUTHORIZED', '用户已关闭「允许 Agent 生图」，不能查询该生成任务。')
+            const generation = mossCollabRuntime.findGenerationByRequestId(args.requestId)
+            if (!generation) throw collabError('GENERATION_NOT_FOUND', '当前页面运行器里没有这个 requestId 的生成记录；可能页面已刷新或被清理。请先查看舞台/相册，不要直接重复提交。')
+            return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(generation), idempotentReplay: true } }
+          }
+          if (kind === 'cancel_generation') {
+            if (!auth.allowGenerate) throw collabError('GENERATION_NOT_AUTHORIZED', '用户已关闭「允许 Agent 生图」，不能取消或管理该生成任务。')
+            return { ok: true, result: await mossCollabRuntime.cancelGeneration(args.generationId) }
+          }
+          if (auth.access !== 'write') throw collabError('WRITE_NOT_AUTHORIZED', '当前只授权只读，不能修改。')
+          if (kind === 'apply_patch') return await applyCollabPatch(command)
+          if (kind === 'edit_prompt') {
+            if (args.instanceId !== latest.instanceId) throw collabError('STALE_INSTANCE', '请重新读取 instanceId。')
+            if (args.edits.some((edit) => edit.field === 'summary') && summaryFocusedRef.current) {
+              throw collabError('USER_EDITING', '用户正在编辑「整图描述」输入框，本次未写入。请等输入框失焦后重新读取原文和版本再试。')
+            }
+            if (args.edits.some((edit) => edit.field === 'negative') && negativeFocusedRef.current) {
+              throw collabError('USER_EDITING', '用户正在编辑「负面提示词」输入框，本次未写入。请等输入框失焦后重新读取原文和版本再试。')
+            }
+            if (polishBusyRef.current) {
+              throw collabError('AI_BUSY', 'AI 润色/自查请求正在进行，暂不修改正文。请等它完成并处理后再读取版本。')
+            }
+            const beforeEditState = {
+              boxes: JSON.stringify(latest.boxes || []),
+              presets: JSON.stringify([latest.mossPromptPresets || [], latest.mossPresetActiveId || '', latest.mossPresetEnabled !== false]),
+              sampling: JSON.stringify((latest.canvasModels || {}).sampling || {}),
+              nonSamplingModels: (() => {
+                const { sampling, ...rest } = latest.canvasModels || {}
+                return JSON.stringify(rest)
+              })(),
+            }
+            const originals = { summary: latest.summary, negative: latest.negative }
+            const { next, applied } = collabApplyPromptEdits(originals, args.edits)
+            const fields = [...new Set(applied.map((item) => item.field))]
+            const afterVersions = {
+              summary: collabFieldVersion('summary', next.summary),
+              negative: collabFieldVersion('negative', next.negative),
+            }
+            const entry = {
+              id: 'undo-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+              kind: 'prompt',
+              at: Date.now(),
+              fields,
+              before: { summary: originals.summary, negative: originals.negative },
+              afterVersions,
+            }
+            collabUndoRef.current.push(entry)
+            if (collabUndoRef.current.length > 10) collabUndoRef.current.shift()
+            Object.assign(collabLatestRef.current, next)
+            refreshCollabText(collabLatestRef.current)
+            collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+            // The workbench is commonly unmounted while chatting; persist now
+            // so remounting restores the agent's edit even before autosave ticks.
+            const draft = persistCollabDraftNow(collabLatestRef.current)
+            if (fields.includes('summary')) setSummary(next.summary)
+            if (fields.includes('negative')) setNegative(next.negative)
+            setDirty(true)
+            publishAgentNotice({
+              id: entry.id,
+              kind: 'prompt',
+              title: 'Agent 已改写提示词',
+              fields,
+              edits: applied.map((item) => ({ field: item.field, oldText: item.oldText, newText: item.newText })),
+              undoId: entry.id,
+            })
+            publishAgentFlash({ id: entry.id, kind: 'prompt', fields })
+            setStatus('Agent 已更新' + fields.map((field) => (field === 'summary' ? '整图描述' : '负面词')).join('、'))
+            // Verification is against the post-write authoritative in-memory
+            // state, never against a freshly constructed copy of the request.
+            const actual = collabLatestRef.current
+            const actualVersions = {
+              summary: collabFieldVersion('summary', actual.summary),
+              negative: collabFieldVersion('negative', actual.negative),
+            }
+            const actualNonSamplingModels = (() => {
+              const { sampling, ...rest } = actual.canvasModels || {}
+              return JSON.stringify(rest)
+            })()
+            const verification = {
+              requestedEdits: args.edits.length,
+              appliedEdits: applied.length,
+              allMatchesUnique: true,
+              expectedResultMatches: actual.summary === next.summary && actual.negative === next.negative,
+              untouchedTextPreserved: (actual.summary === next.summary && actual.negative === next.negative)
+                && (!fields.includes('summary') ? actual.summary === originals.summary : true)
+                && (!fields.includes('negative') ? actual.negative === originals.negative : true),
+              negativeUnchanged: fields.includes('negative') ? null : actual.negative === originals.negative,
+              boxesUnchanged: JSON.stringify(actual.boxes || []) === beforeEditState.boxes,
+              presetUnchanged: JSON.stringify([actual.mossPromptPresets || [], actual.mossPresetActiveId || '', actual.mossPresetEnabled !== false]) === beforeEditState.presets,
+              samplingUnchanged: JSON.stringify((actual.canvasModels || {}).sampling || {}) === beforeEditState.sampling,
+              modelUnchanged: actualNonSamplingModels === beforeEditState.nonSamplingModels,
+              revisionMatches: actual.revision === collabWorkspaceRevision(actual) && actualVersions.summary === afterVersions.summary && actualVersions.negative === afterVersions.negative,
+            }
+            const verified = verification.requestedEdits === verification.appliedEdits
+              && verification.allMatchesUnique === true
+              && verification.expectedResultMatches === true
+              && verification.untouchedTextPreserved === true
+              && verification.boxesUnchanged === true
+              && verification.presetUnchanged === true
+              && verification.samplingUnchanged === true
+              && verification.modelUnchanged === true
+              && verification.revisionMatches === true
+            verification.allPassed = verified
+            const result = {
+              instanceId: actual.instanceId,
+              revision: actual.revision,
+              fieldVersions: actualVersions,
+              applied,
+              verified,
+              verification,
+              persistence: {
+                stateUpdated: true,
+                reactUpdateScheduled: true,
+                draftAttempted: draft.attempted,
+                draftWritten: draft.written,
+                draftReadBack: draft.readBack,
+                draftSaved: draft.saved,
+              },
+            }
+            if (!verified) {
+              return {
+                ok: false,
+                error: { code: 'VERIFY_FAILED', message: '提示词已应用，但写后校验发现不一致；请不要盲目重改或重试，先读取当前状态核对。' },
+                result,
+              }
+            }
+            return { ok: true, result }
+          }
+          if (kind === 'update_settings') {
+            if (args.instanceId !== latest.instanceId) throw collabError('STALE_INSTANCE', '请重新读取 instanceId。')
+            if (args.expectedVersion !== collabSettingsVersion(latest.canvasModels)) {
+              throw collabError('STALE_SETTINGS', '模型/采样设置已在读取后变化，整批未写入。请重新读取 settings.generation 再决定。')
+            }
+            const options = await collabSettingsOptions()
+            const fresh = collabLatestRef.current
+            if (fresh.canvasModels !== latest.canvasModels || collabSettingsVersion(fresh.canvasModels) !== args.expectedVersion) {
+              throw collabError('STALE_SETTINGS', '读取采样参数期间设置又有变化，整批未写入。请重新读取再试。')
+            }
+            const beforeModels = JSON.parse(JSON.stringify(fresh.canvasModels || {}))
+            const nextModels = collabValidateSettingsPatch(beforeModels, args.changes, options)
+            const samplingKeys = ['steps', 'cfg', 'sampler', 'scheduler', 'seedMode', 'seed']
+            const fieldValue = (modelState, key) => samplingKeys.includes(key)
+              ? ((modelState && modelState.sampling) || {})[key]
+              : key === 'loras' ? ((modelState && modelState.loras) || []) : (modelState || {})[key]
+            const afterVersion = collabSettingsVersion(nextModels)
+            const entry = {
+              id: 'undo-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+              kind: 'settings',
+              at: Date.now(),
+              beforeModels,
+              afterVersion,
+              changedKeys: Object.keys(args.changes),
+            }
+            collabUndoRef.current.push(entry)
+            if (collabUndoRef.current.length > 10) collabUndoRef.current.shift()
+            collabLatestRef.current.canvasModels = nextModels
+            collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+            canvasModelsRef.current = nextModels
+            setCanvasModels(nextModels)
+            const prefWritten = pluginPrefs.set('workspaceCanvasModels', nextModels)
+            let prefReadBack = false
+            try {
+              const storedPrefs = JSON.parse(localStorage.getItem(PREF_KEY) || 'null')
+              prefReadBack = !!storedPrefs && JSON.stringify(storedPrefs.workspaceCanvasModels) === JSON.stringify(nextModels)
+            } catch {
+              prefReadBack = false
+            }
+            const oldSampling = beforeModels.sampling || {}
+            const newSampling = nextModels.sampling || {}
+            publishAgentNotice({
+              id: entry.id,
+              kind: 'settings',
+              title: 'Agent 已调整生图设置',
+              changes: Object.keys(args.changes).map((key) => ({
+                key,
+                before: fieldValue(beforeModels, key),
+                after: fieldValue(nextModels, key),
+              })),
+              scopeNote: '这是全局 MOSS 工作台设置，会影响之后其他工作流的生成；未触发生图。',
+              undoId: entry.id,
+            })
+            publishAgentFlash({ id: entry.id, kind: 'settings', fields: [] })
+            setStatus('Agent 已调整生成设置（未自动生图）')
+            const actual = collabLatestRef.current
+            const actualModels = actual.canvasModels || {}
+            const actualSampling = actualModels.sampling || {}
+            const changedKeys = Object.keys(args.changes)
+            const nonSampling = (models) => {
+              const { sampling, ...rest } = models || {}
+              return JSON.stringify(rest)
+            }
+            const pruneChanged = (modelState) => {
+              const copy = JSON.parse(JSON.stringify(modelState || {}))
+              for (const key of changedKeys) {
+                if (samplingKeys.includes(key)) { if (copy.sampling) delete copy.sampling[key] }
+                else delete copy[key]
+              }
+              return JSON.stringify(copy)
+            }
+            const verification = {
+              requestedKeys: changedKeys,
+              appliedKeys: changedKeys.filter((key) => JSON.stringify(fieldValue(actualModels, key)) === JSON.stringify(fieldValue(nextModels, key))),
+              expectedSettingsMatch: JSON.stringify(actualModels) === JSON.stringify(nextModels),
+              otherSettingsPreserved: pruneChanged(actualModels) === pruneChanged(beforeModels),
+              revisionMatches: actual.revision === collabWorkspaceRevision(actual) && collabSettingsVersion(actualModels) === afterVersion,
+            }
+            const verified = verification.expectedSettingsMatch && verification.otherSettingsPreserved
+              && verification.revisionMatches
+              && verification.appliedKeys.length === changedKeys.length
+            const persistence = {
+              stateUpdated: true,
+              reactUpdateScheduled: true,
+              preferenceWritten: prefWritten === true,
+              preferenceReadBack: prefReadBack,
+              persisted: prefWritten === true && prefReadBack,
+            }
+            const result = {
+              applied: true,
+              generated: false,
+              scope: 'global MOSS workbench preference',
+              version: collabSettingsVersion(actualModels),
+              revision: actual.revision,
+              before: { ...beforeModels },
+              after: { ...actualModels },
+              models: {
+                unet: actualModels.unet || '',
+                clip: actualModels.clip || '',
+                vae: actualModels.vae || '',
+                loras: Array.isArray(actualModels.loras) ? actualModels.loras : [],
+              },
+              sampling: actualSampling,
+              changed: changedKeys,
+              verified,
+              verification: { ...verification, allPassed: verified },
+              persistence,
+            }
+            if (!verified) {
+              return {
+                ok: false,
+                error: { code: 'VERIFY_FAILED', message: '设置已尝试应用，但写后校验不一致；请不要盲目重改，先读取当前 settings.generation 核对。' },
+                result,
+              }
+            }
+            if (!persistence.persisted) result.warning = '内存中的生成设置已生效，但浏览器本地偏好写入或读回失败，刷新后可能丢失。'
+            return { ok: true, result }
+          }
+          if (kind === 'update_canvas') {
+            if (args.instanceId !== latest.instanceId) throw collabError('STALE_INSTANCE', '请重新读取 instanceId。')
+            if (args.expectedRevision !== latest.revision) {
+              throw collabError('STALE_REVISION', '画布在读取后已经变化，本次未调整分辨率。请重新读取 canvas 和 revision 后再试。')
+            }
+            if (summaryFocusedRef.current || negativeFocusedRef.current) {
+              throw collabError('USER_EDITING', '用户正在编辑提示词输入框；为避免缩放画框时打断用户，本次未调整画布。请等输入框失焦后重新读取再试。')
+            }
+            if (editing !== null) throw collabError('USER_EDITING', '用户正在编辑画框文字；本次未调整画布。请等用户结束编辑并重新读取再试。')
+            const choices = collabRatioChoices(latest.ratioOptions)
+            if (choices.length === 0) throw collabError('CANVAS_OPTIONS_UNAVAILABLE', '工作台尚未加载可用比例列表；本次未调整画布。请确认画布设置界面已就绪后重新读取。')
+            let chosenRatio
+            if (args.ratio !== undefined) {
+              chosenRatio = choices.find((choice) => choice.id === args.ratio)
+              if (!chosenRatio) throw collabError('INVALID_RATIO', 'ratio 必须是纯比例标识，且在 availableRatios 中；可用值：' + choices.map((choice) => choice.id).join('、'))
+            } else {
+              const currentId = collabRatioId(latest.ratio)
+              chosenRatio = choices.find((choice) => choice.id === currentId) || choices[0]
+            }
+            const nextRatio = chosenRatio.label
+            const nextRatioId = chosenRatio.id
+            const nextMegapixels = args.megapixels !== undefined ? args.megapixels : latest.megapixels
+            if (!Number.isFinite(nextMegapixels) || nextMegapixels < 0.1 || nextMegapixels > 16) {
+              throw collabError('INVALID_SETTING', 'megapixels 必须是 0.1–16 之间的数字。')
+            }
+            if (args.ratio === undefined && args.megapixels === undefined) throw collabError('NO_CHANGE', '没有要调整的分辨率或比例。')
+            const beforeCanvas = {
+              width: latest.size.width,
+              height: latest.size.height,
+              ratio: latest.ratio || '',
+              megapixels: latest.megapixels,
+              multiple: latest.multiple,
+              boxes: JSON.stringify(latest.boxes || []),
+              guides: JSON.stringify(latest.guides || []),
+              prompts: JSON.stringify([latest.summary || '', latest.negative || '']),
+              presets: JSON.stringify([latest.mossPromptPresets || [], latest.mossPresetActiveId || '', latest.mossPresetEnabled !== false]),
+              canvasModels: JSON.stringify(latest.canvasModels || {}),
+            }
+            const scaled = collabScaleCanvasLayout({ size: latest.size, boxes: latest.boxes, guides: latest.guides }, nextRatio, nextMegapixels, latest.multiple)
+            const before = {
+              width: beforeCanvas.width,
+              height: beforeCanvas.height,
+              ratio: collabRatioId(beforeCanvas.ratio),
+              ratioLabel: beforeCanvas.ratio,
+              megapixels: beforeCanvas.megapixels,
+              multiple: beforeCanvas.multiple,
+            }
+            latest.boxes = scaled.boxes
+            latest.guides = scaled.guides
+            latest.size = scaled.size
+            latest.ratio = nextRatio
+            latest.megapixels = nextMegapixels
+            latest.revision = collabWorkspaceRevision(latest)
+            const draft = persistCollabDraftNow(latest)
+            setBoxes(scaled.boxes)
+            setGuides(scaled.guides)
+            setSize(scaled.size)
+            setRatio(nextRatio)
+            setMegapixels(nextMegapixels)
+            setDirty(true)
+            const entry = {
+              id: 'undo-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+              kind: 'canvas',
+              at: Date.now(),
+              before: {
+                size: { width: beforeCanvas.width, height: beforeCanvas.height },
+                ratio: beforeCanvas.ratio,
+                megapixels: beforeCanvas.megapixels,
+                boxes: JSON.parse(beforeCanvas.boxes),
+                guides: JSON.parse(beforeCanvas.guides),
+              },
+              afterSignature: JSON.stringify({
+                width: scaled.size.width, height: scaled.size.height, ratio: nextRatio,
+                megapixels: nextMegapixels, multiple: latest.multiple, boxes: scaled.boxes, guides: scaled.guides,
+              }),
+            }
+            collabUndoRef.current.push(entry)
+            if (collabUndoRef.current.length > 10) collabUndoRef.current.shift()
+            publishAgentNotice({
+              id: entry.id,
+              kind: 'canvas',
+              title: 'Agent 已调整画布分辨率',
+              lines: [
+                before.width + ' × ' + before.height + ' → ' + scaled.size.width + ' × ' + scaled.size.height,
+                '比例 ' + (before.ratioLabel || '未记录') + ' → ' + nextRatio + '；MP ' + before.megapixels + ' → ' + nextMegapixels + '（全局采样设置未改）',
+              ],
+              undoId: entry.id,
+            })
+            publishAgentFlash({ id: entry.id, kind: 'canvas', fields: [] })
+            setStatus('Agent 已调整画布：' + scaled.size.width + ' × ' + scaled.size.height)
+            const actual = collabLatestRef.current
+            const expectedSize = resolveSize(nextRatio, nextMegapixels, actual.multiple)
+            const verification = {
+              ratioAvailable: choices.some((choice) => choice.id === collabRatioId(actual.ratio)),
+              ratioIdMatches: collabRatioId(actual.ratio) === nextRatioId && actual.ratio === nextRatio,
+              dimensionsMatch: actual.size.width === expectedSize.width && actual.size.height === expectedSize.height,
+              boxesScaled: JSON.stringify(actual.boxes || []) === JSON.stringify(scaled.boxes),
+              guidesScaled: JSON.stringify(actual.guides || []) === JSON.stringify(scaled.guides),
+              promptsUnchanged: JSON.stringify([actual.summary || '', actual.negative || '']) === beforeCanvas.prompts,
+              presetsUnchanged: JSON.stringify([actual.mossPromptPresets || [], actual.mossPresetActiveId || '', actual.mossPresetEnabled !== false]) === beforeCanvas.presets,
+              samplingAndModelsUnchanged: JSON.stringify(actual.canvasModels || {}) === beforeCanvas.canvasModels,
+              revisionMatches: actual.revision === collabWorkspaceRevision(actual),
+            }
+            const verified = Object.values(verification).every((value) => value === true)
+            const result = {
+              applied: true,
+              generated: false,
+              scope: 'current MOSS workbench canvas (draft of this workflow); not global sampling preferences',
+              before,
+              canvas: {
+                width: actual.size.width,
+                height: actual.size.height,
+                ratio: collabRatioId(actual.ratio),
+                ratioLabel: actual.ratio,
+                megapixels: actual.megapixels,
+                multiple: actual.multiple,
+                availableRatios: choices.map((choice) => choice.id),
+                availableRatioLabels: choices.map((choice) => choice.label),
+                boxCount: (actual.boxes || []).length,
+                guideCount: (actual.guides || []).length,
+                layoutRescaled: scaled.resized,
+              },
+              revision: actual.revision,
+              verified,
+              verification: { ...verification, allPassed: verified },
+              persistence: {
+                stateUpdated: true,
+                reactUpdateScheduled: true,
+                draftWritten: draft.written,
+                draftReadBack: draft.readBack,
+                draftSaved: draft.saved,
+              },
+            }
+            if (!verified) {
+              return {
+                ok: false,
+                error: { code: 'VERIFY_FAILED', message: '画布调整已尝试应用，但写后校验不一致；请先读取 canvas 和画框状态，不要盲目重试。' },
+                result,
+              }
+            }
+            if (!draft.saved) result.warning = '画布已在当前页面生效，但草稿写入或读回失败，刷新后可能恢复旧状态。'
+            return { ok: true, result }
+          }
+          if (kind === 'update_boxes') {
+            if (args.instanceId !== latest.instanceId) throw collabError('STALE_INSTANCE', '请重新读取 instanceId。')
+            if (args.expectedRevision !== latest.revision) {
+              throw collabError('STALE_REVISION', '画板在读取后已经变化，本次未修改画框。请重新读取 prompt.boxes、canvas 和 revision 后再试。')
+            }
+            if (editing !== null) throw collabError('USER_EDITING', '用户正在编辑画框文字；本次未修改画框。请等用户结束编辑并失焦后重新读取再试。')
+            if (summaryFocusedRef.current || negativeFocusedRef.current) throw collabError('USER_EDITING', '用户正在编辑提示词输入框；为避免打断，本次未修改画框。请等输入框失焦后重新读取。')
+            if (polishBusyRef.current) throw collabError('AI_BUSY', 'AI 润色/自查正在进行，暂不修改画框。请等它完成并处理后再读取版本。')
+            const originalBoxes = latest.boxes || []
+            const plan = collabBoxPlan(args)
+            // Validate and build the entire next list before touching the authoritative mirror.
+            const applied = collabApplyBoxOperations(originalBoxes, latest.size, plan)
+            const beforeBoxesState = {
+              boxes: JSON.stringify(originalBoxes),
+              guides: JSON.stringify(latest.guides || []),
+              canvas: JSON.stringify([latest.size, latest.ratio || '', latest.megapixels, latest.multiple]),
+              prompts: JSON.stringify([latest.summary || '', latest.negative || '']),
+              presets: JSON.stringify([latest.mossPromptPresets || [], latest.mossPresetActiveId || '', latest.mossPresetEnabled !== false]),
+              canvasModels: JSON.stringify(latest.canvasModels || {}),
+            }
+            latest.boxes = applied.boxes
+            latest.revision = collabWorkspaceRevision(latest)
+            const draft = persistCollabDraftNow(latest)
+            setBoxes(applied.boxes)
+            setSelected(null)
+            setEditing(null)
+            setDirty(true)
+            const entry = {
+              id: 'undo-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+              kind: 'boxes',
+              at: Date.now(),
+              before: { boxes: JSON.parse(beforeBoxesState.boxes) },
+              afterSignature: JSON.stringify(applied.boxes),
+              afterCanvasSignature: JSON.stringify([latest.size, latest.ratio || '', latest.megapixels, latest.multiple]),
+            }
+            collabUndoRef.current.push(entry)
+            if (collabUndoRef.current.length > 10) collabUndoRef.current.shift()
+            publishAgentNotice({
+              id: entry.id,
+              kind: 'boxes',
+              title: 'Agent 已调整画框',
+              lines: ['新增 ' + applied.summary.added + ' 个，更新 ' + applied.summary.updated + ' 个，删除 ' + applied.summary.removed + ' 个；当前共 ' + applied.summary.afterCount + ' 个画框。'],
+              undoId: entry.id,
+            })
+            publishAgentFlash({ id: entry.id, kind: 'boxes', fields: [] })
+            setStatus('Agent 已调整画框（' + applied.summary.beforeCount + ' → ' + applied.summary.afterCount + '）')
+            const actual = collabLatestRef.current
+            const verification = {
+              expectedBoxesMatch: JSON.stringify(actual.boxes || []) === JSON.stringify(applied.boxes),
+              countsMatch: (actual.boxes || []).length === applied.summary.afterCount,
+              guidesUnchanged: JSON.stringify(actual.guides || []) === beforeBoxesState.guides,
+              canvasUnchanged: JSON.stringify([actual.size, actual.ratio || '', actual.megapixels, actual.multiple]) === beforeBoxesState.canvas,
+              promptsUnchanged: JSON.stringify([actual.summary || '', actual.negative || '']) === beforeBoxesState.prompts,
+              presetsUnchanged: JSON.stringify([actual.mossPromptPresets || [], actual.mossPresetActiveId || '', actual.mossPresetEnabled !== false]) === beforeBoxesState.presets,
+              samplingAndModelsUnchanged: JSON.stringify(actual.canvasModels || {}) === beforeBoxesState.canvasModels,
+              revisionMatches: actual.revision === collabWorkspaceRevision(actual),
+            }
+            const verified = Object.values(verification).every((value) => value === true)
+            const result = {
+              applied: true,
+              generated: false,
+              scope: 'current MOSS workbench boxes (pixels); prompts/models/sampling unchanged',
+              summary: applied.summary,
+              revision: actual.revision,
+              boxes: collabBoxViews(actual.boxes),
+              verified,
+              verification: { ...verification, allPassed: verified },
+              persistence: {
+                stateUpdated: true,
+                reactUpdateScheduled: true,
+                draftWritten: draft.written,
+                draftReadBack: draft.readBack,
+                draftSaved: draft.saved,
+              },
+            }
+            if (!verified) {
+              return {
+                ok: false,
+                error: { code: 'VERIFY_FAILED', message: '画框修改已尝试应用，但写后校验不一致；请先重新读取 prompt.boxes，不要盲目重试。' },
+                result,
+              }
+            }
+            if (!draft.saved) result.warning = '画框已在当前页面生效，但草稿写入或读回失败，刷新后可能恢复旧状态。'
+            return { ok: true, result }
+          }
+          throw collabError('UNKNOWN_COMMAND', '不支持的工作台命令。')
+        } catch (error) {
+          return {
+            ok: false,
+            error: { code: String((error && error.code) || 'BROWSER_ERROR'), message: String((error && error.message) || error) },
+          }
+        }
+      }
+      collabExecutorRef.current = collabExecuteCommand
+      mossCollabRuntime.executor = collabExecuteCommand
+
+      function undoLastAgentChange() {
+        const entry = collabUndoRef.current.pop()
+        if (!entry) {
+          publishAgentNotice({ id: 'undo-none', kind: 'info', title: '没有可撤销的 Agent 修改', lines: [] })
+          return
+        }
+        const latest = collabLatestRef.current
+        if (entry.kind === 'patch') {
+          if (entry.instanceId !== latest.instanceId || entry.afterRevision !== collabWorkspaceRevision(latest) ||
+              latest.boxEditing || summaryFocusedRef.current || negativeFocusedRef.current || polishBusyRef.current) {
+            publishAgentNotice({ id: 'undo-stale', kind: 'info', title: '当前画板已变化或正在编辑，未撤销合并修改', lines: [] })
+            setStatus('为避免覆盖新内容，未撤销合并修改')
+            return
+          }
+          const persistence = commitCollabPatch(latest, entry.before)
+          const title = Object.values(persistence).includes(false) ? '已撤销合并修改，但本地保存失败' : '已撤销 Agent 合并修改'
+          publishAgentNotice({ id: 'undo-done-' + entry.id, kind: 'info', title, lines: [] })
+          setStatus(title)
+          return
+        }
+        if (entry.kind === 'prompt') {
+          const stale = entry.fields.some(
+            (field) => collabFieldVersion(field, latest[field]) !== entry.afterVersions[field],
+          )
+          if (stale) {
+            publishAgentNotice({
+              id: 'undo-stale',
+              kind: 'info',
+              title: '无法自动撤销这次提示词修改',
+              lines: ['相关正文在 Agent 修改后又被改动过；为避免覆盖你的新内容，没有恢复旧文本。'],
+            })
+            setStatus('提示词已变化，未自动撤销')
+            return
+          }
+          Object.assign(collabLatestRef.current, entry.before)
+          refreshCollabText(collabLatestRef.current)
+          collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+          persistCollabDraftNow(collabLatestRef.current)
+          if (entry.fields.includes('summary')) setSummary(entry.before.summary)
+          if (entry.fields.includes('negative')) setNegative(entry.before.negative)
+          setDirty(true)
+          publishAgentNotice({
+            id: 'undo-done-' + entry.id,
+            kind: 'info',
+            title: '已撤销上次 Agent 提示词修改',
+            lines: entry.fields.map((field) => '已恢复修改前的' + (field === 'summary' ? '整图描述' : '负面提示词') + '文本。'),
+          })
+          publishAgentFlash({ id: entry.id + '-undo', kind: 'prompt', fields: entry.fields })
+          setStatus('已撤销 Agent 的提示词修改')
+          return
+        }
+        if (entry.kind === 'settings') {
+          if (collabSettingsVersion(latest.canvasModels) !== entry.afterVersion) {
+            publishAgentNotice({
+              id: 'undo-stale',
+              kind: 'info',
+              title: '无法自动撤销这次参数调整',
+              lines: ['模型设置或随机种子在 Agent 修改后已经变化，未恢复旧参数以免覆盖新的设置。'],
+            })
+            setStatus('设置已变化，未自动撤销')
+            return
+          }
+          collabLatestRef.current.canvasModels = entry.beforeModels
+          collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+          canvasModelsRef.current = entry.beforeModels
+          setCanvasModels(entry.beforeModels)
+          pluginPrefs.set('workspaceCanvasModels', entry.beforeModels)
+          publishAgentNotice({
+            id: 'undo-done-' + entry.id,
+            kind: 'info',
+            title: '已撤销上次 Agent 生成设置调整',
+            lines: ['已恢复修改前的生成设置：' + entry.changedKeys.join('、') + '。'],
+          })
+          publishAgentFlash({ id: entry.id + '-undo', kind: 'settings', fields: [] })
+          setStatus('已撤销 Agent 的生成设置调整')
+          return
+        }
+        if (entry.kind === 'canvas') {
+          const currentSignature = JSON.stringify({
+            width: latest.size.width, height: latest.size.height, ratio: latest.ratio,
+            megapixels: latest.megapixels, multiple: latest.multiple, boxes: latest.boxes || [], guides: latest.guides || [],
+          })
+          if (currentSignature !== entry.afterSignature) {
+            publishAgentNotice({
+              id: 'undo-stale',
+              kind: 'info',
+              title: '无法自动撤销这次画布调整',
+              lines: ['画布尺寸、比例、画框或辅助线在 Agent 调整后又发生了变化；为避免覆盖你的新布局，没有恢复旧尺寸。'],
+            })
+            setStatus('画布已变化，未自动撤销')
+            return
+          }
+          const before = entry.before
+          collabLatestRef.current.size = { ...before.size }
+          collabLatestRef.current.ratio = before.ratio
+          collabLatestRef.current.megapixels = before.megapixels
+          collabLatestRef.current.boxes = JSON.parse(JSON.stringify(before.boxes))
+          collabLatestRef.current.guides = JSON.parse(JSON.stringify(before.guides))
+          collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+          const restored = persistCollabDraftNow(collabLatestRef.current)
+          setSize({ ...before.size })
+          setRatio(before.ratio)
+          setMegapixels(before.megapixels)
+          setBoxes(JSON.parse(JSON.stringify(before.boxes)))
+          setGuides(JSON.parse(JSON.stringify(before.guides)))
+          setDirty(true)
+          publishAgentNotice({
+            id: 'undo-done-' + entry.id,
+            kind: 'info',
+            title: '已撤销上次 Agent 画布调整',
+            lines: ['已恢复 ' + before.size.width + ' × ' + before.size.height + '、比例 ' + (before.ratio || '未记录') + ' 与 ' + before.megapixels + ' MP，并恢复调整前的画框和辅助线。'],
+          })
+          publishAgentFlash({ id: entry.id + '-undo', kind: 'canvas', fields: [] })
+          setStatus(restored.saved ? '已撤销 Agent 的画布调整' : '已撤销画布调整，但草稿保存失败')
+          return
+        }
+        if (entry.kind === 'boxes') {
+          const currentCanvasSignature = JSON.stringify([latest.size, latest.ratio || '', latest.megapixels, latest.multiple])
+          if (JSON.stringify(latest.boxes || []) !== entry.afterSignature || currentCanvasSignature !== entry.afterCanvasSignature) {
+            publishAgentNotice({
+              id: 'undo-stale',
+              kind: 'info',
+              title: '无法自动撤销这次画框调整',
+              lines: ['画框或画布尺寸在 Agent 修改后又发生了变化；为避免覆盖你的新布局或恢复越界坐标，没有恢复旧画框。'],
+            })
+            setStatus('画框已变化，未自动撤销')
+            return
+          }
+          const restoredBoxes = JSON.parse(JSON.stringify(entry.before.boxes))
+          collabLatestRef.current.boxes = restoredBoxes
+          collabLatestRef.current.revision = collabWorkspaceRevision(collabLatestRef.current)
+          const restored = persistCollabDraftNow(collabLatestRef.current)
+          setBoxes(restoredBoxes)
+          setSelected(null)
+          setEditing(null)
+          setDirty(true)
+          publishAgentNotice({
+            id: 'undo-done-' + entry.id,
+            kind: 'info',
+            title: '已撤销上次 Agent 画框调整',
+            lines: ['已恢复调整前的 ' + restoredBoxes.length + ' 个画框。'],
+          })
+          publishAgentFlash({ id: entry.id + '-undo', kind: 'boxes', fields: [] })
+          setStatus(restored.saved ? '已撤销 Agent 的画框调整' : '已撤销画框调整，但草稿保存失败')
+          return
+        }
+      }
+
+      useEffect(() => {
+        mossCollabRuntime.access = collabAccess
+        mossCollabRuntime.allowGenerate = collabAllowGenerate === true
+        mossCollabRuntime.file = file || ''
+        mossCollabRuntime.configure()
+      }, [collabAccess, collabAllowGenerate, file])
 
       /** Freeze the whole board into a named archive that can be reloaded later. */
       const saveSnapshotNow = () => {
@@ -20745,6 +24805,9 @@ window.__ModuleLoader__.load({
         setBoxes(sanitizeBoxes(Array.isArray(entry.boxes) ? entry.boxes : [], useWidth, useHeight))
         setGuides(Array.isArray(entry.guides) ? entry.guides.map(normalizeGuide).filter(Boolean) : [])
         setReferenceUrl(typeof entry.referenceUrl === 'string' ? entry.referenceUrl : '')
+        setReferenceSource(entry.referenceUrl ? (typeof entry.referenceSource === 'string' ? entry.referenceSource : 'unknown') : 'none')
+        setReferenceJobId(typeof entry.referenceJobId === 'string' ? entry.referenceJobId : '')
+        setReferenceGeneratedAt(Number.isFinite(Number(entry.referenceGeneratedAt)) ? Number(entry.referenceGeneratedAt) : null)
         setReferenceOpacity(typeof entry.referenceOpacity === 'number' ? clamp(entry.referenceOpacity, 0, 100) : 55)
         setNegative(typeof entry.negative === 'string' ? entry.negative : '')
         setSelected(null)
@@ -20753,22 +24816,98 @@ window.__ModuleLoader__.load({
         setStatus('已载入画板：' + entry.name)
       }
 
-      /** Layout-JSON item (abs_centralized yxyx) to one canvas box. */
-      const layoutItemToBox = (item, width, height) => {
+      /** Coordinate rules carried by a MOSS layout (old exported layouts omit them). */
+      const layoutRules = (layout) => ({
+        yxyx: String((layout && layout.bbox_format) || 'yxyx').toLowerCase() === 'yxyx',
+        centered:
+          layout && layout.bbox_coord_space
+            ? String(layout.bbox_coord_space).toLowerCase().indexOf('central') >= 0
+            : true,
+      })
+
+      /** Convert one Layout-JSON item to canvas pixels, preserving text and palette. */
+      const layoutItemToBox = (item, width, height, layout) => {
         const bbox = Array.isArray(item && item.bbox) ? item.bbox.map(Number) : null
         if (!bbox || bbox.length !== 4 || bbox.some((value) => !Number.isFinite(value))) return null
-        const [y1, x1, y2, x2] = bbox
+        const rules = layoutRules(layout)
+        const raw = rules.yxyx ? [bbox[1], bbox[0], bbox[3], bbox[2]] : bbox
+        let x1 = Math.min(raw[0], raw[2])
+        let x2 = Math.max(raw[0], raw[2])
+        let y1 = Math.min(raw[1], raw[3])
+        let y2 = Math.max(raw[1], raw[3])
+        if (rules.centered) {
+          x1 += width / 2
+          x2 += width / 2
+          y1 += height / 2
+          y2 += height / 2
+        }
+        const isText = item && item.label === 'text'
         return {
-          x: width / 2 + Math.min(x1, x2),
-          y: height / 2 + Math.min(y1, y2),
-          width: Math.abs(x2 - x1),
-          height: Math.abs(y2 - y1),
+          x: x1,
+          y: y1,
+          width: x2 - x1,
+          height: y2 - y1,
           metadata: {
-            type: item.label === 'text' ? 'text' : item.label || 'object',
-            character: item.label === 'character',
-            desc: typeof item.caption === 'string' ? item.caption : '',
+            type: isText ? 'text' : 'obj',
+            character: item && item.label === 'character',
+            desc: item && typeof item.caption === 'string' ? item.caption : '',
+            text: isText && item && typeof item.text === 'string' ? item.text : '',
+            palette: Array.isArray(item && item.palette)
+              ? item.palette.filter((entry) => typeof entry === 'string' && entry).slice(0, 5)
+              : [],
           },
         }
+      }
+
+      /**
+       * Layout JSON from the skill has no width/height. Prefer explicit dimensions,
+       * then the PNG pixels, and only derive a canvas from box extents when neither
+       * fits. That keeps every imported box visible instead of silently clipping it.
+       */
+      const layoutCanvas = (layout, items, meta, step) => {
+        const candidate = (width, height, source) => {
+          if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) return null
+          const boxes = items.map((item) => layoutItemToBox(item, width, height, layout))
+          if (boxes.some((box) => !box)) return null
+          const eps = 0.01
+          const fits = boxes.every(
+            (box) =>
+              box.x >= -eps &&
+              box.y >= -eps &&
+              box.x + box.width <= width + eps &&
+              box.y + box.height <= height + eps,
+          )
+          return { width, height, boxes, source, fits }
+        }
+        const px = meta && meta.size ? meta.size : {}
+        const candidates = []
+        candidates.push(candidate(Number(layout.width), Number(layout.height), 'layout'))
+        candidates.push(candidate(Number(px.width), Number(px.height), 'image'))
+        if (Number(px.width) !== Number(px.height)) {
+          candidates.push(candidate(Number(px.height), Number(px.width), 'image-rotated'))
+        }
+        const usable = candidates.filter(Boolean)
+        const fitted = usable.find((entry) => entry.fits)
+        if (fitted) return fitted
+
+        // No supplied size contains the coordinates: rebuild a 16px grid canvas
+        // from the extents (same rule as the comic board importer).
+        const rawBoxes = items.map((item) => layoutItemToBox(item, 0, 0, layout)).filter(Boolean)
+        if (rawBoxes.length === 0) return null
+        const rules = layoutRules(layout)
+        const grid = Math.max(16, Number(step) || 16)
+        const up = (value) => Math.max(grid, Math.ceil(Math.max(0, value) / grid) * grid)
+        let width = Math.max(...rawBoxes.map((box) => box.x + box.width))
+        let height = Math.max(...rawBoxes.map((box) => box.y + box.height))
+        if (rules.centered) {
+          const halfW = Math.max(...rawBoxes.flatMap((box) => [Math.abs(box.x), Math.abs(box.x + box.width)]))
+          const halfH = Math.max(...rawBoxes.flatMap((box) => [Math.abs(box.y), Math.abs(box.y + box.height)]))
+          width = halfW * 2
+          height = halfH * 2
+        }
+        width = up(width)
+        height = up(height)
+        return { width, height, boxes: items.map((item) => layoutItemToBox(item, width, height, layout)), source: 'derived', fits: true }
       }
 
       /** Fill the board (boxes, summary, ratio/MP, seed) from the reference image. */
@@ -20780,23 +24919,38 @@ window.__ModuleLoader__.load({
           return
         }
         let filename = ''
+        let subfolder = ''
+        let referencePath = ''
         try {
-          filename = new URL(reference, window.location.origin).searchParams.get('filename') || ''
+          const parsed = new URL(reference, window.location.origin)
+          filename = parsed.searchParams.get('filename') || ''
+          subfolder = parsed.searchParams.get('subfolder') || ''
+          referencePath = parsed.searchParams.get('path') || ''
         } catch {
           filename = ''
         }
-        if (!filename) {
+        if (!filename && !referencePath) {
           setStatus('本地参考图没有画板参数')
           setImportOpen(false)
           return
         }
         setImportBusy(true)
         try {
-          const res = await fetch('/plugin/comfy-status/output-meta?filename=' + encodeURIComponent(filename), {
+          let metaUrl = '/plugin/comfy-status/output-meta'
+          if (filename) {
+            metaUrl += '?filename=' + encodeURIComponent(filename)
+            if (subfolder) metaUrl += '&sub=' + encodeURIComponent(subfolder)
+          } else {
+            metaUrl += '?path=' + encodeURIComponent(referencePath)
+          }
+          const res = await fetch(metaUrl, {
             cache: 'no-store',
           })
           const data = await res.json().catch(() => null)
-          const meta = data && data.ok ? data.meta : null
+          if (!res.ok || !data || !data.ok) {
+            throw new Error((data && data.error) || 'HTTP ' + res.status)
+          }
+          const meta = data.meta
           let layout = meta && meta.layout ? meta.layout : null
           // The plugin's own generations carry the layout in the positive prompt
           // instead of a MOSSImageLayoutPrompt node.
@@ -20817,37 +24971,72 @@ window.__ModuleLoader__.load({
             }
           }
           const items = layout && Array.isArray(layout.items) ? layout.items : []
-          if (!layout || items.length === 0) {
-            setStatus('参考图里没有画板参数')
-            setImportOpen(false)
-            return
-          }
-          const width = meta && meta.size && Number.isFinite(meta.size.width) ? meta.size.width : size.width
-          const height = meta && meta.size && Number.isFinite(meta.size.height) ? meta.size.height : size.height
-          const summaryText =
-            layout.summary && typeof layout.summary.caption === 'string'
+          const hasBoxes = Boolean(layout && items.length > 0)
+          const positive = meta && meta.positive ? meta.positive : null
+          const positiveText =
+            positive && typeof positive.text === 'string'
+              ? positive.text
+              : positive && typeof positive.raw === 'string'
+                ? positive.raw
+                : ''
+          const summaryText = hasBoxes
+            ? layout.summary && typeof layout.summary.caption === 'string'
               ? layout.summary.caption
               : typeof layout.summary === 'string'
                 ? layout.summary
-                : ''
-          const nextBoxes = items.map((item) => layoutItemToBox(item, width, height)).filter(Boolean)
-          setSize({ width, height })
-          if (meta.resolution) {
-            if (typeof meta.resolution.ratio === 'string') setRatio(meta.resolution.ratio)
-            if (typeof meta.resolution.megapixels === 'number') setMegapixels(meta.resolution.megapixels)
-            if (typeof meta.resolution.multiple === 'number') setMultiple(meta.resolution.multiple)
+                : positiveText
+            : positiveText
+          if (!hasBoxes && !summaryText.trim()) {
+            setStatus('参考图没有可读取的提示词或画板参数（可能不是由本插件生成）')
+            setImportOpen(false)
+            return
           }
+          const canvas = layoutCanvas(layout || {}, items, meta, meta.resolution && meta.resolution.multiple)
+          if (!canvas || canvas.boxes.some((box) => !box)) throw new Error('参考图的画框坐标无法换算')
+          const width = canvas.width
+          const height = canvas.height
+          const nextBoxes = canvas.boxes
+          setSize({ width, height })
+          const resolution = meta.resolution || {}
+          if (typeof resolution.ratio === 'string' && resolution.ratio) {
+            const ratioId = String(resolution.ratio).match(/^\s*(\d+\s*:\s*\d+)/)
+            const same = ratioOptions.find(
+              (option) => option === resolution.ratio || (ratioId && option.replace(/\s+/g, ' ').startsWith(ratioId[1].replace(/\s+/g, ' '))),
+            )
+            setRatio(same || resolution.ratio)
+          } else {
+            const wanted = width / height
+            let best = ''
+            let bestGap = Infinity
+            for (const option of ratioOptions) {
+              const match = /^(\d+)\s*:\s*(\d+)/.exec(String(option))
+              if (!match) continue
+              const gap = Math.abs(Math.log(wanted / (Number(match[1]) / Number(match[2]))))
+              if (gap < bestGap) {
+                best = option
+                bestGap = gap
+              }
+            }
+            if (best && bestGap < 0.02) setRatio(best)
+          }
+          if (typeof resolution.megapixels === 'number') setMegapixels(resolution.megapixels)
+          else setMegapixels(Math.round((width * height / (1024 * 1024)) * 100) / 100)
+          if (typeof resolution.multiple === 'number') setMultiple(resolution.multiple)
           setSummary(summaryText)
           setBoxes(sanitizeBoxes(nextBoxes, width, height))
           if (meta.sampler && typeof meta.sampler.seed === 'number') {
             setCanvasModels({
               ...canvasModels,
-              sampling: { ...(canvasModels.sampling || {}), seed: meta.sampler.seed },
+              sampling: { ...(canvasModels.sampling || {}), seed: meta.sampler.seed, seedMode: 'fixed' },
             })
           }
           setSelected(null)
           setDirty(true)
-          setStatus('已从参考图导入画板')
+          setStatus(
+            hasBoxes
+              ? '已从参考图导入画板' + (canvas.source === 'derived' ? '（按画框范围调整画布）' : '')
+              : '已从参考图导入提示词、比例/MP 和种子（无画框）',
+          )
         } catch (error) {
           setStatus('读取参考图失败：' + String((error && error.message) || error))
         } finally {
@@ -20880,6 +25069,9 @@ window.__ModuleLoader__.load({
         setBoxes(sanitizeBoxes(source.boxes || [], useWidth, useHeight))
         setGuides(Array.isArray(source.guides) ? source.guides.map(normalizeGuide).filter(Boolean) : [])
         setReferenceUrl(typeof source.referenceUrl === 'string' ? source.referenceUrl : '')
+        setReferenceSource(source.referenceUrl ? (typeof source.referenceSource === 'string' ? source.referenceSource : 'unknown') : 'none')
+        setReferenceJobId(typeof source.referenceJobId === 'string' ? source.referenceJobId : '')
+        setReferenceGeneratedAt(Number.isFinite(Number(source.referenceGeneratedAt)) ? Number(source.referenceGeneratedAt) : null)
         setReferenceOpacity(
           typeof source.referenceOpacity === 'number' ? clamp(source.referenceOpacity, 0, 100) : 55,
         )
@@ -21044,10 +25236,11 @@ window.__ModuleLoader__.load({
         h(
           'div',
           { style: WORKSPACE_TOOLBAR, className: 'dshComfyWorkbenchBar' },
-          importOpen
+          importDialog.shown
             ? h(
                 'div',
                 {
+                  className: 'dshComfyModalBackdrop' + (importDialog.closing ? ' is-closing' : ''),
                   style: {
                     position: 'fixed',
                     inset: 0,
@@ -21064,6 +25257,10 @@ window.__ModuleLoader__.load({
                 h(
                   'div',
                   {
+                    role: 'dialog',
+                    'aria-modal': 'true',
+                    'aria-label': '导入参考图参数',
+                    className: 'dshComfyModalPanel' + (importDialog.closing ? ' is-closing' : ''),
                     style: {
                       width: 380,
                       maxWidth: 'calc(100vw - 40px)',
@@ -21074,11 +25271,11 @@ window.__ModuleLoader__.load({
                       boxShadow: '0 24px 64px rgba(0, 0, 0, 0.35)',
                     },
                   },
-                  h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 8 } }, '导入参考图画板'),
+                   h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 8 } }, '导入参考图参数'),
                   h(
                     'div',
                     { style: { fontSize: 12, color: 'var(--dsw-alias-label-secondary)', lineHeight: 1.6 } },
-                    '将会覆盖当前的画板设置（画框、整图描述、比例 / MP、种子），是否确认填入参考图的画板参数？',
+                     '将会覆盖当前的画板设置（画框、整图描述、比例 / MP、种子）。没有画框的参考图会导入整图提示词并清空当前画框，是否确认？',
                   ),
                   h(
                     'div',
@@ -21170,6 +25367,9 @@ window.__ModuleLoader__.load({
               ],
               onPick: (value) => {
                 setReferenceUrl(value)
+                setReferenceSource(value ? 'reference' : 'none')
+                setReferenceJobId('')
+                setReferenceGeneratedAt(null)
                 setDirty(true)
               },
               dark: canvasNight,
@@ -21674,38 +25874,39 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { style: WORKSPACE_AREA },
-              boxes.length === 0
-                ? h('div', { className: 'dshComfyBoxEmpty', style: EMPTY }, '在画布上双击空白加框')
-                : h(
-                    'div',
-                    { style: { marginBottom: 12 } },
-                    h(
-                      'div',
-                      { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 } },
-                      h('span', { style: { fontSize: 11, fontWeight: 600 } }, '画框'),
-                      h(
-                        'span',
-                        { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' } },
-                        boxes.length + ' 个',
-                      ),
-                      h('span', { style: { flex: 1 } }),
-                      h(
-                        'button',
-                        {
-                          type: 'button',
-                          className: 'dshCanvasBtn',
-                          title: '清空画板上的全部画框',
-                          style: {
-                            minHeight: 24,
-                            padding: '2px 8px',
-                            color: 'var(--dsw-alias-state-error-primary)',
+              h(
+                WorkspaceSection,
+                {
+                  title: '画框',
+                  badge: boxes.length + ' 个',
+                  open: sectionOpen('boxes'),
+                  onToggle: () => toggleSection('boxes'),
+                  style: { marginBottom: 10 },
+                  aside:
+                    boxes.length > 0
+                      ? h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'dshCanvasBtn',
+                            title: '清空画板上的全部画框',
+                            style: {
+                              minHeight: 24,
+                              padding: '2px 8px',
+                              color: 'var(--dsw-alias-state-error-primary)',
+                            },
+                            onClick: () => setClearOpen(true),
                           },
-                          onClick: () => setClearOpen(true),
-                        },
-                        '清空',
-                      ),
-                    ),
-                    h(
+                          '清空',
+                        )
+                      : null,
+                },
+                boxes.length === 0
+                  ? h('div', { className: 'dshComfyBoxEmpty', style: Object.assign({}, EMPTY, { marginTop: 8 }) }, '在画布上双击空白加框')
+                  : h(
+                      'div',
+                      { style: { marginTop: 8 } },
+                      h(
                       'div',
                       {
                         ref: listRef,
@@ -21834,20 +26035,15 @@ window.__ModuleLoader__.load({
                   )
                 })(),
               ),
-              h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'baseline',
-                    gap: 8,
-                    margin: '14px 0 2px',
-                    paddingTop: 12,
-                    borderTop: '1px solid var(--dsw-alias-border-l1)',
-                  },
-                },
-                h('span', { style: { fontSize: 11, fontWeight: 600 } }, '画板'),
               ),
+              h(
+                WorkspaceSection,
+                {
+                  title: '画板',
+                  open: sectionOpen('board'),
+                  onToggle: () => toggleSection('board'),
+                  style: { marginTop: 14, paddingTop: 12, borderTop: '1px solid var(--dsw-alias-border-l1)' },
+                },
               h(
                 'label',
                 {
@@ -21862,7 +26058,25 @@ window.__ModuleLoader__.load({
               ),
               h('textarea', {
                 value: summary,
-                style: WORKSPACE_AREA_INPUT,
+                style: Object.assign({}, WORKSPACE_AREA_INPUT, {
+                  transition: 'border-color 180ms ease, box-shadow 180ms ease',
+                  borderColor:
+                    agentFlash && agentFlash.kind === 'prompt' && agentFlash.fields.includes('summary')
+                      ? 'var(--dsw-alias-state-business-primary)'
+                      : undefined,
+                  boxShadow:
+                    agentFlash && agentFlash.kind === 'prompt' && agentFlash.fields.includes('summary')
+                      ? 'inset 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent)'
+                      : undefined,
+                }),
+                onFocus: () => {
+                  summaryFocusedRef.current = true
+                  setSummaryFocused(true)
+                },
+                onBlur: () => {
+                  summaryFocusedRef.current = false
+                  setSummaryFocused(false)
+                },
                 onChange: (event) => {
                   setSummary(event.target.value)
                   setDirty(true)
@@ -21882,16 +26096,259 @@ window.__ModuleLoader__.load({
               ),
               h('textarea', {
                 value: negative,
-                style: Object.assign({}, WORKSPACE_AREA_INPUT, { minHeight: 60 }),
+                style: Object.assign({}, WORKSPACE_AREA_INPUT, {
+                  minHeight: 60,
+                  transition: 'border-color 180ms ease, box-shadow 180ms ease',
+                  borderColor:
+                    agentFlash && agentFlash.kind === 'prompt' && agentFlash.fields.includes('negative')
+                      ? 'var(--dsw-alias-state-business-primary)'
+                      : undefined,
+                  boxShadow:
+                    agentFlash && agentFlash.kind === 'prompt' && agentFlash.fields.includes('negative')
+                      ? 'inset 0 0 0 2px color-mix(in srgb, var(--dsw-alias-state-business-primary) 45%, transparent)'
+                      : undefined,
+                }),
                 placeholder: '留空则沿用模板',
+                onFocus: () => {
+                  negativeFocusedRef.current = true
+                  setNegativeFocused(true)
+                },
+                onBlur: () => {
+                  negativeFocusedRef.current = false
+                  setNegativeFocused(false)
+                },
                 onChange: (event) => {
                   setNegative(event.target.value)
                   setDirty(true)
                 },
               }),
+              agentNotice
+                ? h(
+                    'div',
+                    {
+                      key: agentNotice.id,
+                      style: {
+                        marginTop: 8,
+                        padding: '7px 9px',
+                        borderRadius: 9,
+                        border: '1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l2))',
+                        background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 9%, var(--dsw-alias-bg-layer-1))',
+                        animation: 'dshPageIn 220ms cubic-bezier(0.22, 1, 0.36, 1) both',
+                      },
+                    },
+                    h(
+                      'div',
+                      { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                      h('span', { style: { fontSize: 11, fontWeight: 600, flex: 1 } }, agentNotice.title),
+                      agentNotice.undoId
+                        ? h(
+                            'button',
+                            {
+                              type: 'button',
+                              className: 'dshCanvasBtn',
+                              style: { padding: '2px 8px', fontSize: 10, minHeight: 24 },
+                              title: '仅当相关字段仍是 Agent 修改后的内容时才恢复修改前文本，避免覆盖你之后的手动输入。',
+                              onClick: undoLastAgentChange,
+                            },
+                            '撤销本次修改',
+                          )
+                        : null,
+                    ),
+                    agentNotice.kind === 'prompt' && Array.isArray(agentNotice.edits)
+                      ? agentNotice.edits.map((edit, index) =>
+                          h(
+                            'div',
+                            {
+                              key: index,
+                              style: {
+                                marginTop: 5,
+                                fontSize: 10,
+                                lineHeight: 1.5,
+                                color: 'var(--dsw-alias-label-secondary)',
+                                overflowWrap: 'anywhere',
+                              },
+                            },
+                            h('span', { style: { fontWeight: 600 } }, (edit.field === 'summary' ? '整图描述' : '负面词') + '：'),
+                            h('span', { style: { textDecoration: 'line-through', opacity: 0.72 } }, edit.oldText.slice(0, 180) + (edit.oldText.length > 180 ? '…' : '')),
+                            h('span', null, ' → '),
+                            h('span', { style: { color: 'var(--dsw-alias-label-primary)', fontWeight: 500 } }, edit.newText.slice(0, 260) + (edit.newText.length > 260 ? '…' : '')),
+                          ),
+                        )
+                      : null,
+                    agentNotice.kind === 'settings' && Array.isArray(agentNotice.changes)
+                      ? h(
+                          'div',
+                          { style: { display: 'flex', flexWrap: 'wrap', gap: 5, marginTop: 6 } },
+                          ...agentNotice.changes.map((change, index) =>
+                            h(
+                              'span',
+                              {
+                                key: index,
+                                style: {
+                                  padding: '2px 6px',
+                                  borderRadius: 6,
+                                  background: 'var(--dsw-alias-bg-layer-1)',
+                                  fontSize: 10,
+                                  color: 'var(--dsw-alias-label-primary)',
+                                  fontVariantNumeric: 'tabular-nums',
+                                },
+                              },
+                              change.key +
+                                '：' +
+                                JSON.stringify(change.before) +
+                                ' → ' +
+                                JSON.stringify(change.after),
+                            ),
+                          ),
+                        )
+                      : null,
+                    agentNotice.kind === 'settings' && agentNotice.scopeNote
+                      ? h('div', { style: { marginTop: 5, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } }, agentNotice.scopeNote)
+                      : null,
+                    Array.isArray(agentNotice.lines)
+                      ? agentNotice.lines.map((line, index) =>
+                          h('div', { key: index, style: { marginTop: 5, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } }, line),
+                        )
+                      : null,
+                  )
+                : null,
+              ),
               h(
-                'div',
+                WorkspaceSection,
                 {
+                  title: '固定提示词预设',
+                  badge: mossPresetApplied
+                    ? '已钉住 · ' + activeMossPreset.name
+                    : mossPresets.length > 0
+                      ? mossPresets.length + ' 套预设'
+                      : '无预设',
+                  badgeStyle: mossPresetApplied
+                    ? { fontSize: 10, fontWeight: 600, color: '#f59e0b', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }
+                    : null,
+                  open: sectionOpen('preset'),
+                  onToggle: () => toggleSection('preset'),
+                  style: {
+                    marginTop: 10,
+                    padding: 10,
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                    borderRadius: 10,
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                  },
+                },
+                h(
+                  'div',
+                  { style: { display: 'flex', gap: 6, alignItems: 'center', marginTop: 7 } },
+                  h(
+                    'div',
+                    { style: { flex: 1, minWidth: 90 } },
+                    h(Dropdown, {
+                      title: '选择本次追加到 MOSS 整图描述与负面提示词末尾的预设',
+                      value: activeMossPreset ? activeMossPreset.id : '',
+                      options: [{ value: '', label: '未选择预设' }].concat(
+                        mossPresets.map((item) => ({ value: item.id, label: item.name })),
+                      ),
+                      onPick: (id) => {
+                        setMossPresetActiveId(id)
+                        if (id) setMossPresetEnabled(true)
+                      },
+                      dark: canvasNight,
+                      menuMinWidth: 220,
+                    }),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      title: mossPresetApplied
+                        ? '固定词生效中：点击停用（预设内容保留）'
+                        : activeMossPreset
+                          ? mossPresetHasText
+                            ? '点击钉住：生成时把固定词追加到末尾'
+                            : '当前预设内容为空：点击打开管理并填写'
+                          : '先新建一套固定提示词预设',
+                      onClick: () => {
+                        if (!activeMossPreset || !mossPresetHasText) {
+                          setPresetDialogOpen(true)
+                          return
+                        }
+                        setMossPresetEnabled(!(mossPresetEnabled !== false))
+                      },
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 4,
+                        flex: 'none',
+                        padding: '5px 8px',
+                        borderRadius: 7,
+                        borderWidth: 1,
+                        borderStyle: mossPresetApplied ? 'solid' : 'dashed',
+                        borderColor: mossPresetApplied ? '#f59e0b' : 'var(--dsw-alias-border-l2)',
+                        background: mossPresetApplied ? 'rgba(245, 158, 11, 0.14)' : 'transparent',
+                        color: mossPresetApplied ? '#f59e0b' : 'var(--dsw-alias-label-secondary)',
+                        fontSize: 10,
+                        fontWeight: 600,
+                        fontFamily: 'inherit',
+                        cursor: 'pointer',
+                      },
+                    },
+                    h(Icon, { name: 'pin', size: 10 }),
+                    mossPresetApplied ? '已钉住' : '钉住',
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      onClick: () => setPresetDialogOpen(true),
+                      style: {
+                        flex: 'none',
+                        padding: '5px 8px',
+                        borderRadius: 7,
+                        border: '1px solid var(--dsw-alias-border-l2)',
+                        background: 'var(--dsw-alias-bg-base)',
+                        color: 'var(--dsw-alias-label-secondary)',
+                        fontSize: 10,
+                        fontFamily: 'inherit',
+                        cursor: 'pointer',
+                      },
+                    },
+                    '管理预设',
+                  ),
+                ),
+                h(
+                  'div',
+                  { style: { marginTop: 6, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+                  !activeMossPreset
+                    ? mossPresets.length > 0
+                      ? '选择一套预设并点「钉住」；固定词只追加在提交内容末尾，不改写正文。'
+                      : '还没有预设：点「管理预设」可按模型新建多套正/负固定词。'
+                    : mossPresetApplied
+                      ? '生成时追加到末尾；只影响实际提交，整图描述和负面提示词正文保持不变。'
+                      : mossPresetEnabled === false
+                        ? '已选择「' + activeMossPreset.name + '」但已停用；点上方「钉住」可启用。'
+                        : '当前预设内容为空：点「管理预设」填写固定词。',
+                ),
+              ),
+              h(
+                WorkspaceSection,
+                {
+                  title: 'Agent 协作',
+                  badge:
+                    collabState.state === 'connected'
+                      ? '● 已连接'
+                      : collabState.state === 'blocked'
+                        ? '● 未连接'
+                        : '○ 未连接',
+                  badgeStyle: {
+                    fontSize: 9,
+                    color:
+                      collabState.state === 'connected'
+                        ? 'var(--dsw-alias-state-success-primary)'
+                        : collabState.state === 'blocked'
+                          ? 'var(--dsw-alias-state-error-primary)'
+                          : 'var(--dsw-alias-label-secondary)',
+                  },
+                  open: sectionOpen('agent'),
+                  onToggle: () => toggleSection('agent'),
                   style: {
                     marginTop: 12,
                     padding: 12,
@@ -21902,8 +26359,115 @@ window.__ModuleLoader__.load({
                 },
                 h(
                   'div',
-                  { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, marginBottom: 6 } },
-                  h('span', { style: { fontSize: 11, fontWeight: 600, flex: 'none', whiteSpace: 'nowrap' } }, 'AI 润色'),
+                  { style: { fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)', margin: '4px 0 6px' } },
+                  '工作台级权限：对能调用 MOSS 工具的会话统一生效，并会持久保存；不再绑定某个会话。',
+                ),
+                h(
+                  'div',
+                  { style: { marginTop: 0 } },
+                  h(SegmentToggle, {
+                    value: collabAccess,
+                    options: [
+                      { value: 'off', label: '关闭' },
+                      { value: 'read', label: '只读' },
+                      { value: 'write', label: '可读写' },
+                    ],
+                    onChange: (value) => {
+                      setCollabAccess(value)
+                      pluginPrefs.set('mossAgentAccess', value)
+                      if (value !== 'write') {
+                        setCollabAllowGenerate(false)
+                        mossCollabRuntime.allowGenerate = false
+                        pluginPrefs.set('mossAgentAllowGenerate', false)
+                      }
+                      mossCollabRuntime.notice = null
+                      mossCollabRuntime.flash = null
+                      setAgentNotice(null)
+                      setAgentFlash(null)
+                    },
+                  }),
+                ),
+                collabAccess === 'write'
+                  ? h(
+                      'label',
+                      {
+                        style: {
+                          display: 'flex',
+                          alignItems: 'center',
+                          gap: 7,
+                          marginTop: 7,
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          border: '1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 24%, var(--dsw-alias-border-l1))',
+                          background: 'var(--dsw-alias-bg-base)',
+                          cursor: 'pointer',
+                          fontSize: 10,
+                          lineHeight: 1.4,
+                          color: 'var(--dsw-alias-label-primary)',
+                        },
+                        title: '开启后任何能调用 MOSS 工具的会话都可按需发起一次生图、查询进度和取消；会占用显卡与排队时间。权限会持久保存。',
+                      },
+                      h('input', {
+                        type: 'checkbox',
+                        checked: collabAllowGenerate,
+                        onChange: (event) => {
+                          setCollabAllowGenerate(event.target.checked)
+                          pluginPrefs.set('mossAgentAllowGenerate', event.target.checked)
+                        },
+                      }),
+                      h('span', { style: { fontWeight: 600 } }, '允许 Agent 生图'),
+                      h('span', { style: { marginLeft: 'auto', fontSize: 9, color: 'var(--dsw-alias-label-secondary)' } }, collabAllowGenerate ? '已开启' : '默认关闭'),
+                    )
+                  : null,
+                h(
+                  'div',
+                  { style: { marginTop: 6, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+                  collabAccess === 'write'
+                    ? '可读写：任何会话中的 Agent 都可精确替换整图描述/负面词，并调白名单采样参数；界面即时显示并可逐次撤销。只有开启「允许 Agent 生图」后才能发起、查进度或取消。画框/预设/模型文件/凭据不可写。'
+                    : collabAccess === 'read'
+                      ? '只读：Agent 可按需读取舞台图、整图描述/负面词/画框/预设和模型设置，不能修改。'
+                      : '关闭时所有 MOSS 工具都拒绝访问本工作台。开启后权限持续保存，直到你手动关闭或切换级别。',
+                ),
+                h(
+                  'div',
+                  {
+                    style: {
+                      marginTop: 5,
+                      fontSize: 10,
+                      lineHeight: 1.5,
+                      color:
+                        collabState.state === 'blocked'
+                          ? 'var(--dsw-alias-state-error-primary)'
+                          : 'var(--dsw-alias-label-secondary)',
+                    },
+                  },
+                  collabState.message,
+                ),
+                collabAccess === 'write'
+                  ? h(
+                      'div',
+                      { style: { marginTop: 4, fontSize: 9, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+                      '采样参数是全局工作台偏好，改动会影响之后其他工作流；助手模型设置不在此处写入。',
+                    )
+                  : null,
+              ),
+              h(
+                WorkspaceSection,
+                {
+                  title: 'AI 润色与自查',
+                  open: sectionOpen('ai'),
+                  onToggle: () => toggleSection('ai'),
+                  style: {
+                    marginTop: 12,
+                    padding: 12,
+                    border: '1px solid var(--dsw-alias-border-l1)',
+                    borderRadius: 10,
+                    background: 'var(--dsw-alias-bg-layer-1)',
+                  },
+                },
+                h(
+                  'div',
+                  { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, margin: '6px 0 6px' } },
                   h(
                     'div',
                     { style: { flex: '1 1 120px', minWidth: 0 } },
@@ -21938,7 +26502,9 @@ window.__ModuleLoader__.load({
                   h('textarea', {
                     value: polishInstruction,
                     style: Object.assign({}, WORKSPACE_AREA_INPUT, { minHeight: 52 }),
-                    placeholder: '怎么润色（例如：更有电影感、补充材质细节）',
+                    placeholder: visionImage
+                      ? '看图要求（例如：写成 MOSS 日系插画提示词，强调构图和光线；也可写「只提取人物服装」）'
+                      : '怎么润色（例如：更有电影感、补充材质细节）；自查时填检查重点（可选）',
                     onChange: (event) => setPolishInstruction(event.target.value),
                   }),
                   polishBusy
@@ -21969,7 +26535,7 @@ window.__ModuleLoader__.load({
                             animation: 'dshComfySpin 0.8s linear infinite',
                           },
                         }),
-                        '润色中…',
+                        polishMsg || '润色中…',
                       )
                     : null,
                 ),
@@ -21977,8 +26543,9 @@ window.__ModuleLoader__.load({
                   value: polishMode,
                   options: [
                     { value: 'single', label: '选中框' },
+                    { value: 'summary', label: '仅整图' },
                     { value: 'board', label: '整个画板' },
-                    { value: 'all', label: '画板 + 整图' },
+                    { value: 'all', label: '整图+框' },
                   ],
                   onChange: (value) => setPolishMode(value),
                 }),
@@ -22008,9 +26575,9 @@ window.__ModuleLoader__.load({
                       disabled: polishBusy,
                       onClick: runPolishNow,
                     },
-                    polishBusy ? '润色中…' : '润色',
+                    polishBusy ? polishMsg || '润色中…' : polishMode === 'summary' ? '润色整图' : '润色',
                   ),
-                  polishResult
+                  polishCanApply
                     ? h(
                         'button',
                         {
@@ -22018,7 +26585,15 @@ window.__ModuleLoader__.load({
                           style: { flex: 1 },
                           onClick: applyPolish,
                         },
-                        polishResult.summary ? '写入画板' : '写入画框',
+                        polishResult.review
+                          ? '应用建议'
+                          : polishResult.summary || polishResult.target === 'summary'
+                          ? polishResult.items
+                            ? '写入画板'
+                            : '写入整图描述'
+                          : polishResult.target === 'single'
+                            ? '写入原画框'
+                            : '写入画框',
                       )
                     : null,
                   h(
@@ -22030,6 +26605,213 @@ window.__ModuleLoader__.load({
                     },
                     polishChatOpen ? '收起对话' : '查看对话',
                   ),
+                ),
+                h(
+                  'div',
+                  {
+                    style: {
+                      marginTop: 10,
+                      paddingTop: 9,
+                      borderTop: '1px dashed var(--dsw-alias-border-l2)',
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' } },
+                    h('span', { style: { fontSize: 11, fontWeight: 600 } }, '看图写提示词'),
+                    h(
+                      'span',
+                      { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } },
+                      '上传参考图，和上面的要求一起发给模型',
+                    ),
+                  ),
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'center', gap: 7, marginTop: 6 } },
+                    visionImage
+                      ? h('img', {
+                          src: visionImage.dataUrl,
+                          alt: '看图写词参考图',
+                          title: visionImage.name,
+                          style: {
+                            width: 42,
+                            height: 42,
+                            flex: 'none',
+                            objectFit: 'cover',
+                            borderRadius: 6,
+                            border: '1px solid var(--dsw-alias-border-l2)',
+                          },
+                        })
+                      : null,
+                    h(
+                      'div',
+                      { style: { flex: 1, minWidth: 0 } },
+                      h(
+                        'div',
+                        {
+                          title: visionImage ? visionImage.name : '',
+                          style: {
+                            fontSize: 10,
+                            lineHeight: 1.4,
+                            color: 'var(--dsw-alias-label-secondary)',
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          },
+                        },
+                        visionImage ? visionImage.name : 'PNG / JPEG / WebP / GIF；过大的图片自动压缩',
+                      ),
+                      h(
+                        'div',
+                        { style: { display: 'flex', gap: 5, marginTop: 4 } },
+                        h('input', {
+                          ref: visionInputRef,
+                          type: 'file',
+                          accept: 'image/png,image/jpeg,image/webp,image/gif,image/*',
+                          style: { display: 'none' },
+                          onChange: pickVisionImage,
+                        }),
+                        h(
+                          'button',
+                          {
+                            type: 'button',
+                            className: 'dshCanvasBtn',
+                            style: { padding: '3px 7px', fontSize: 10 },
+                            disabled: polishBusy,
+                            onClick: () => visionInputRef.current && visionInputRef.current.click(),
+                          },
+                          visionImage ? '更换图片' : '上传图片',
+                        ),
+                        visionImage
+                          ? h(
+                              'button',
+                              {
+                                type: 'button',
+                                className: 'dshCanvasBtn',
+                                style: { padding: '3px 7px', fontSize: 10 },
+                                disabled: polishBusy,
+                                onClick: () => {
+                                  setVisionImage(null)
+                                  setVisionError('')
+                                },
+                              },
+                              '移除',
+                            )
+                          : null,
+                      ),
+                    ),
+                    h(
+                      'button',
+                      {
+                        type: 'button',
+                        disabled: polishBusy || !visionImage || (polishMode === 'single' && (selected === null || !boxes[selected])),
+                        title: !visionImage
+                          ? '先上传参考图'
+                          : polishMode === 'single' && (selected === null || !boxes[selected])
+                            ? '选中一个画框后，可以按图写该画框的描述'
+                            : '把参考图和上面的要求发给模型，只输出提示词',
+                        onClick: runImagePromptNow,
+                        style: {
+                          flex: 'none',
+                          padding: '6px 8px',
+                          borderRadius: 8,
+                          border: '1px solid var(--dsw-alias-state-business-primary)',
+                          background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent)',
+                          color: 'var(--dsw-alias-state-business-primary)',
+                          fontSize: 11,
+                          fontWeight: 600,
+                          fontFamily: 'inherit',
+                          whiteSpace: 'nowrap',
+                          cursor:
+                            polishBusy || !visionImage || (polishMode === 'single' && (selected === null || !boxes[selected]))
+                              ? 'default'
+                              : 'pointer',
+                          opacity:
+                            polishBusy || !visionImage || (polishMode === 'single' && (selected === null || !boxes[selected]))
+                              ? 0.45
+                              : 1,
+                        },
+                      },
+                      polishBusy && polishMsg === '看图写词中…'
+                        ? '写词中…'
+                        : polishMode === 'single'
+                          ? '按图写画框'
+                          : '按图写整图',
+                    ),
+                  ),
+                  visionError
+                    ? h(
+                        'div',
+                        { style: { marginTop: 5, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-state-error-primary)' } },
+                        visionError,
+                      )
+                    : null,
+                  h(
+                    'div',
+                    { style: { marginTop: 5, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+                    '写入目标跟随上方模式：选「选中框」就写当前画框，其它模式写入整图描述。需要先选支持看图的模型。',
+                  ),
+                ),
+                h(
+                  'div',
+                  {
+                    style: {
+                      marginTop: 10,
+                      paddingTop: 9,
+                      borderTop: '1px dashed var(--dsw-alias-border-l2)',
+                    },
+                  },
+                  h(
+                    'div',
+                    { style: { display: 'flex', alignItems: 'baseline', gap: 6, flexWrap: 'wrap' } },
+                    h('span', { style: { fontSize: 11, fontWeight: 600 } }, '舞台成图自查'),
+                    h(
+                      'span',
+                      { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)' } },
+                      '直接读取当前舞台生成图，不改画框叠层',
+                    ),
+                  ),
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dshCanvasBtn',
+                      disabled: polishBusy || reviewPreparing || Boolean(reviewUnavailableReason),
+                      title:
+                        reviewUnavailableReason ||
+                        '把当前舞台成图和提示词发给模型；选「选中框」时会附带该区域放大图。先显示检查发现和前后对照，点「应用建议」后才写入。',
+                      onClick: runStageReviewNow,
+                      style: {
+                        width: '100%',
+                        marginTop: 6,
+                        padding: '6px 8px',
+                        borderRadius: 8,
+                        border: '1px solid var(--dsw-alias-state-business-primary)',
+                        background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 12%, transparent)',
+                        color: 'var(--dsw-alias-state-business-primary)',
+                        fontSize: 11,
+                        fontWeight: 600,
+                        fontFamily: 'inherit',
+                        cursor:
+                          polishBusy || reviewPreparing || Boolean(reviewUnavailableReason) ? 'default' : 'pointer',
+                        opacity:
+                          polishBusy || reviewPreparing || Boolean(reviewUnavailableReason) ? 0.45 : 1,
+                      },
+                    },
+                    reviewBusy ? '模型正在看图检查…' : '让模型检查并调整',
+                  ),
+                  h(
+                    'div',
+                    { style: { marginTop: 5, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-label-secondary)' } },
+                    '检查范围跟随上方模式。模型先给出发现与改写建议；只有点「应用建议」才会写入当前画板。',
+                  ),
+                  reviewError
+                    ? h(
+                        'div',
+                        { style: { marginTop: 5, fontSize: 10, lineHeight: 1.5, color: 'var(--dsw-alias-state-error-primary)' } },
+                        reviewError,
+                      )
+                    : null,
                 ),
                 polishBusy
                   ? h(
@@ -22092,6 +26874,32 @@ window.__ModuleLoader__.load({
                       polishResult.text,
                     )
                   : null,
+                polishResult && polishResult.review && Array.isArray(polishResult.findings)
+                  ? h(
+                      'div',
+                      {
+                        style: {
+                          marginTop: 6,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          border: '1px solid var(--dsw-alias-border-l2)',
+                          background: 'var(--dsw-alias-bg-layer-1)',
+                          fontSize: 11,
+                          lineHeight: 1.5,
+                        },
+                      },
+                      h('div', { style: { fontWeight: 600, marginBottom: 3 } }, '检查发现'),
+                      polishResult.findings.length > 0
+                        ? polishResult.findings.map((finding, index) =>
+                            h(
+                              'div',
+                              { key: index, style: { whiteSpace: 'pre-wrap', color: 'var(--dsw-alias-label-primary)' } },
+                              '• ' + finding,
+                            ),
+                          )
+                        : h('div', { style: { color: 'var(--dsw-alias-label-secondary)' } }, '模型没有列出具体问题。'),
+                    )
+                  : null,
                 polishResult && polishResult.summary
                   ? h(
                       'div',
@@ -22108,7 +26916,22 @@ window.__ModuleLoader__.load({
                           overflowY: 'auto',
                         },
                       },
-                      '整图描述：' + polishResult.summary,
+                      polishResult.review
+                        ? h(
+                            React.Fragment,
+                            null,
+                            h(
+                              'div',
+                              { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary)', marginBottom: 3 } },
+                              '原整图描述：' +
+                                String(
+                                  (polishResult.baseline && polishResult.baseline.summary) || '（空）',
+                                ),
+                            ),
+                            h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '建议改写 · 整图描述'),
+                            h('div', null, polishResult.summary),
+                          )
+                        : '整图描述：' + polishResult.summary,
                     )
                   : null,
                 polishResult && polishResult.items
@@ -22131,7 +26954,37 @@ window.__ModuleLoader__.load({
                               overflowY: 'auto',
                             },
                           },
-                          (item.id ? '#' + (Number(item.id) + 1) + ' ' : '') + item.text,
+                          polishResult.review
+                            ? h(
+                                React.Fragment,
+                                null,
+                                h(
+                                  'div',
+                                  {
+                                    style: {
+                                      fontSize: 10,
+                                      color: 'var(--dsw-alias-label-secondary)',
+                                      marginBottom: 3,
+                                    },
+                                  },
+                                  '画框 #' +
+                                    (Number(item.id) + 1) +
+                                    ' · 原描述：' +
+                                    String(
+                                      (() => {
+                                        const hit =
+                                          Array.isArray(polishResult.baseline && polishResult.baseline.items) &&
+                                          polishResult.baseline.items.find(
+                                            (entry) => String(entry.id) === String(item.id),
+                                          )
+                                        return hit ? hit.text : '（未找到）'
+                                      })(),
+                                    ),
+                                ),
+                                h('div', { style: { fontWeight: 600, marginBottom: 2 } }, '建议改写'),
+                                h('div', null, item.text),
+                              )
+                            : (item.id ? '#' + (Number(item.id) + 1) + ' ' : '') + item.text,
                         ),
                       ),
                     )
@@ -22194,10 +27047,11 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
-        polishChatOpen
+        polishChatDialog.shown
           ? h(
               'div',
               {
+                className: 'dshComfyModalBackdrop' + (polishChatDialog.closing ? ' is-closing' : ''),
                 style: {
                   position: 'fixed',
                   inset: 0,
@@ -22214,6 +27068,10 @@ window.__ModuleLoader__.load({
               h(
                 'div',
                 {
+                  role: 'dialog',
+                  'aria-modal': 'true',
+                  'aria-label': '润色对话',
+                  className: 'dshComfyModalPanel' + (polishChatDialog.closing ? ' is-closing' : ''),
                   style: {
                     width: 720,
                     maxWidth: 'calc(100vw - 40px)',
@@ -22225,7 +27083,6 @@ window.__ModuleLoader__.load({
                     background: 'var(--dsw-alias-bg-base)',
                     boxShadow: '0 24px 70px rgba(0, 0, 0, 0.3)',
                     overflow: 'hidden',
-                    animation: 'dshPageIn 200ms cubic-bezier(0.22, 1, 0.36, 1) both',
                   },
                 },
                 h(
@@ -22319,6 +27176,7 @@ window.__ModuleLoader__.load({
                               },
                             },
                             (turn.role === 'assistant' ? '助手' : '你') +
+                              (turn.mode ? ' · ' + (POLISH_MODE_LABELS[turn.mode] || turn.mode) : '') +
                               (turn.tokens ? ' · ' + formatTokens(turn.tokens) : ''),
                           ),
                           h(
@@ -22366,6 +27224,21 @@ window.__ModuleLoader__.load({
           onClose: () => setModelPanel(false),
           night: canvasNight,
         }),
+        h(MossPromptPresetDialog, {
+          open: presetDialogOpen,
+          presets: mossPresets,
+          activeId: mossPresetActiveId,
+          enabled: mossPresetEnabled !== false,
+          samplePrompt: summary,
+          sampleNegative: negative,
+          onClose: () => setPresetDialogOpen(false),
+          onSave: (next) => {
+            setMossPromptPresets(next.presets)
+            setMossPresetActiveId(next.activeId)
+            setMossPresetEnabled(next.enabled)
+            setPresetDialogOpen(false)
+          },
+        }),
         h(ConfirmDialog, {
           open: clearOpen,
           title: '清空全部画框？',
@@ -22382,11 +27255,11 @@ window.__ModuleLoader__.load({
     const ALBUM_CSS = [
       '.dshComfyWA{position:absolute;inset:0;z-index:40;display:flex;flex-direction:column;background:var(--dsw-alias-bg-base);animation:dshComfyWAFade .16s ease both}',
       // 退场：整体淡出并略微收拢，顶栏上移、信息面板右移，像把画板重新翻出来。
-      '.dshComfyWA.is-closing{animation:dshComfyWAOut .2s cubic-bezier(.4,0,1,1) both;pointer-events:none}',
+      '.dshComfyWA.is-closing{animation:dshComfyWAOut .18s cubic-bezier(.23,1,.32,1) both;pointer-events:none}',
       '@keyframes dshComfyWAFade{from{opacity:0}to{opacity:1}}',
       '@keyframes dshComfyWAOut{from{opacity:1;transform:scale(1)}to{opacity:0;transform:scale(.985)}}',
-      '.dshComfyWA.is-closing .dshComfyWA-bar{transform:translateY(-8px);transition:transform .2s cubic-bezier(.4,0,1,1)}',
-      '.dshComfyWA.is-closing .dshComfyWA-info{transform:translateX(14px);transition:transform .2s cubic-bezier(.4,0,1,1)}',
+      '.dshComfyWA.is-closing .dshComfyWA-bar{transform:translateY(-8px);transition:transform .18s cubic-bezier(.23,1,.32,1)}',
+      '.dshComfyWA.is-closing .dshComfyWA-info{transform:translateX(14px);transition:transform .18s cubic-bezier(.23,1,.32,1)}',
       '@keyframes dshComfyWARise{from{opacity:0;transform:translateY(6px)}to{opacity:1;transform:none}}',
       '@keyframes dshComfyWAPop{from{opacity:0;transform:scale(.96)}to{opacity:1;transform:none}}',
       '@keyframes dshComfyWASlide{from{opacity:0;transform:translateX(10px)}to{opacity:1;transform:none}}',
@@ -22500,7 +27373,21 @@ window.__ModuleLoader__.load({
       ensureBaseStyle()
       const reduced = useReducedMotion()
       const open = Boolean(props.open)
-      const items = Array.isArray(props.items) ? props.items : []
+      // React uses the image URL as the card key and as the selected-image id.
+      // Duplicate URLs (several prompt ids pointing at the same output file)
+      // make reconciliation reuse the wrong nodes and leave stale cards behind,
+      // so the album always works on a URL-unique list.
+      const items = (() => {
+        const seen = new Set()
+        const out = []
+        for (const option of Array.isArray(props.items) ? props.items : []) {
+          const url = option && typeof option.url === 'string' ? option.url : ''
+          if (!url || seen.has(url)) continue
+          seen.add(url)
+          out.push(option)
+        }
+        return out
+      })()
       const metaByUrl = props.metaByUrl || {}
       const referenceUrl = props.referenceUrl || ''
       const [visible, setVisible] = useState(open)
@@ -22542,6 +27429,13 @@ window.__ModuleLoader__.load({
           return undefined
         }
         if (!visibleRef.current) return undefined
+        if (reduced) {
+          visibleRef.current = false
+          setVisible(false)
+          setClosing(false)
+          setPick('')
+          return undefined
+        }
         setClosing(true)
         const timer = setTimeout(() => {
           visibleRef.current = false
@@ -22550,7 +27444,7 @@ window.__ModuleLoader__.load({
           setPick('')
         }, ALBUM_EXIT_MS)
         return () => clearTimeout(timer)
-      }, [open])
+      }, [open, reduced])
 
       // The engine's own output folder, fetched when that source is shown.
       useEffect(() => {
@@ -22561,7 +27455,15 @@ window.__ModuleLoader__.load({
           .then((res) => res.json())
           .then((data) => {
             if (alive && data && data.ok && Array.isArray(data.files)) {
-              setOutputFiles(data.files.map((file) => ({ url: file.url, label: file.name })))
+              const seen = new Set()
+              const next = []
+              for (const file of data.files) {
+                const url = file && typeof file.url === 'string' ? file.url : ''
+                if (!url || seen.has(url)) continue
+                seen.add(url)
+                next.push({ url, label: file.name || url })
+              }
+              setOutputFiles(next)
             }
           })
           .catch(() => {
