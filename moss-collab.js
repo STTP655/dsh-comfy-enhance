@@ -410,11 +410,37 @@ export function createMossCollabBridge(options = {}) {
   return { poll, unregister, dispatch, dispose }
 }
 
+function checkBox(box, index, updating, group = updating ? 'update' : 'add') {
+  const label = group + '[' + index + ']'
+  if (!isObject(box)) throw codedError('INVALID_ARGS', label + ' 必须是对象。')
+  const allowed = ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette', ...(updating ? ['index'] : [])]
+  if (Object.keys(box).some((key) => !allowed.includes(key))) throw codedError('INVALID_ARGS', label + ' 包含未知字段。')
+  if (updating && (!Number.isSafeInteger(box.index) || box.index < 1)) throw codedError('INVALID_ARGS', label + '.index 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
+  if (box.kind !== 'object' && box.kind !== 'character' && box.kind !== 'text') throw codedError('INVALID_ARGS', label + '.kind 只能是 object、character 或 text。')
+  for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
+    if (!Number.isSafeInteger(box[key])) throw codedError('INVALID_ARGS', label + '.' + key + ' 必须是整数（画布像素/角度）。')
+  }
+  if (box.x < 0 || box.y < 0 || box.x > 100000 || box.y > 100000) throw codedError('INVALID_ARGS', label + ' 的 x/y 超出合理范围（不能为负）。')
+  if (box.width < 16 || box.height < 16 || box.width > 100000 || box.height > 100000) throw codedError('INVALID_ARGS', label + ' 的 width/height 必须为至少 16 像素的整数。')
+  if (box.rotation < -360 || box.rotation > 360) throw codedError('INVALID_ARGS', label + '.rotation 必须在 -360 到 360 度之间。')
+  if (typeof box.desc !== 'string' || typeof box.text !== 'string' || box.desc.length > 20000 || box.text.length > 20000) {
+    throw codedError('INVALID_ARGS', label + ' 的 desc/text 必须是字符串，各最多 20000 字符。')
+  }
+  if (box.kind !== 'text' && box.text !== '') throw codedError('INVALID_ARGS', label + ' 为 object/character 时请用 desc，text 必须为空字符串。')
+  if (!Array.isArray(box.palette) || box.palette.length > 5 || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
+    throw codedError('INVALID_ARGS', label + '.palette 必须是最多 5 个字符串的数组。')
+  }
+  const copy = { kind: box.kind, x: box.x, y: box.y, width: box.width, height: box.height, desc: box.desc, text: box.text, rotation: box.rotation, palette: [...box.palette] }
+  if (updating) copy.index = box.index
+  return copy
+}
+
 /** Validate the lightweight tool arguments before sending them to the browser. */
 // Reuse the single-operation validators. No subcommand is dispatched here:
 // the browser will check the entire plan against one live revision before writing.
 function validateWorkspacePatch(args) {
   const { instanceId, expectedRevision, edits = [], add = [], update = [], remove = [], settings = [], settingsVersion = '' } = args
+  const { boxesMode = 'patch', boxes = [] } = args
   if (typeof instanceId !== 'string' || !instanceId || typeof expectedRevision !== 'string' || !expectedRevision || expectedRevision.length > 200) {
     throw codedError('INVALID_ARGS', '需要当前 instanceId 和 expectedRevision。')
   }
@@ -423,9 +449,22 @@ function validateWorkspacePatch(args) {
   }
   const plan = { instanceId, expectedRevision }
   if (edits.length) plan.edits = validateAgentArgs('edit_prompt', { instanceId, expectedRevision, edits }).edits
-  if (add.length + update.length + remove.length) {
-    const boxes = validateAgentArgs('update_boxes', { instanceId, expectedRevision, add, update, remove })
-    plan.boxes = { add: boxes.add, update: boxes.update, remove: boxes.remove }
+  if (!['patch', 'replace_all'].includes(boxesMode) || !Array.isArray(boxes)) {
+    throw codedError('INVALID_ARGS', 'boxesMode 只能是 patch 或 replace_all，boxes 必须是数组。')
+  }
+  const deltaCount = add.length + update.length + remove.length
+  if (boxesMode === 'replace_all') {
+    if (deltaCount || !boxes.length || boxes.length > 200) {
+      throw codedError('INVALID_ARGS', '整套换框须用 boxes 给出 1–200 个最终画框，add/update/remove 必须为空。')
+    }
+    // Distinct wire shape: an older workbench cannot mistake a replacement
+    // for an append, and no existing indices or synthetic removals are sent.
+    plan.boxes = { replaceAll: Array.from(boxes, (box, i) => checkBox(box, i, false, 'boxes')) }
+  } else if (boxes.length) {
+    throw codedError('INVALID_ARGS', '只有明确替换所有旧框时，才可传 boxes 并指定 boxesMode: "replace_all"。')
+  } else if (deltaCount) {
+    const delta = validateAgentArgs('update_boxes', { instanceId, expectedRevision, add, update, remove })
+    plan.boxes = { add: delta.add, update: delta.update, remove: delta.remove }
   }
   if (settings.length) {
     const changes = {}
@@ -603,6 +642,7 @@ export function validateAgentArgs(kind, args) {
     return clean
   }
   if (kind === 'update_boxes') {
+    if (args.boxesMode !== undefined || args.boxes !== undefined) throw codedError('INVALID_ARGS', '整套换框请用 moss_workbench_apply_patch。')
     if (typeof args.instanceId !== 'string' || !args.instanceId) throw codedError('INVALID_ARGS', 'update_boxes 需要 moss_workbench_read 返回的 instanceId。')
     if (typeof args.expectedRevision !== 'string' || !args.expectedRevision || args.expectedRevision.length > 200) {
       throw codedError('INVALID_ARGS', 'update_boxes 需要 expectedRevision；画框索引与坐标都以该 revision 的读取结果为准。')
@@ -613,30 +653,6 @@ export function validateAgentArgs(kind, args) {
       if (args[key].length > 50) throw codedError('INVALID_ARGS', key + ' 一次最多 50 项。')
       arrays[key] = args[key]
     }
-    const checkBox = (box, index, updating) => {
-      const label = (updating ? 'update' : 'add') + '[' + index + ']'
-      if (!isObject(box)) throw codedError('INVALID_ARGS', label + ' 必须是对象。')
-      const allowed = ['kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette', ...(updating ? ['index'] : [])]
-      if (Object.keys(box).some((key) => !allowed.includes(key))) throw codedError('INVALID_ARGS', label + ' 包含未知字段。')
-      if (updating && (!Number.isSafeInteger(box.index) || box.index < 1)) throw codedError('INVALID_ARGS', label + '.index 必须是正整数（与 prompt.boxes 返回的 index 一致，从 1 开始）。')
-      if (box.kind !== 'object' && box.kind !== 'character' && box.kind !== 'text') throw codedError('INVALID_ARGS', label + '.kind 只能是 object、character 或 text。')
-      for (const key of ['x', 'y', 'width', 'height', 'rotation']) {
-        if (!Number.isSafeInteger(box[key])) throw codedError('INVALID_ARGS', label + '.' + key + ' 必须是整数（画布像素/角度）。')
-      }
-      if (box.x < 0 || box.y < 0 || box.x > 100000 || box.y > 100000) throw codedError('INVALID_ARGS', label + ' 的 x/y 超出合理范围（不能为负）。')
-      if (box.width < 16 || box.height < 16 || box.width > 100000 || box.height > 100000) throw codedError('INVALID_ARGS', label + ' 的 width/height 必须为至少 16 像素的整数。')
-      if (box.rotation < -360 || box.rotation > 360) throw codedError('INVALID_ARGS', label + '.rotation 必须在 -360 到 360 度之间。')
-      if (typeof box.desc !== 'string' || typeof box.text !== 'string' || box.desc.length > 20000 || box.text.length > 20000) {
-        throw codedError('INVALID_ARGS', label + ' 的 desc/text 必须是字符串，各最多 20000 字符。')
-      }
-      if (box.kind !== 'text' && box.text !== '') throw codedError('INVALID_ARGS', label + ' 为 object/character 时请用 desc，text 必须为空字符串。')
-      if (!Array.isArray(box.palette) || box.palette.length > 5 || box.palette.some((item) => typeof item !== 'string' || item.length > 100)) {
-        throw codedError('INVALID_ARGS', label + '.palette 必须是最多 5 个字符串的数组。')
-      }
-      const copy = { kind: box.kind, x: box.x, y: box.y, width: box.width, height: box.height, desc: box.desc, text: box.text, rotation: box.rotation, palette: [...box.palette] }
-      if (updating) copy.index = box.index
-      return copy
-    }
     const add = arrays.add.map((box, index) => checkBox(box, index, false))
     const update = arrays.update.map((box, index) => checkBox(box, index, true))
     const remove = []
@@ -645,7 +661,7 @@ export function validateAgentArgs(kind, args) {
       remove.push(value)
     }
     if (add.length + update.length + remove.length === 0) throw codedError('INVALID_ARGS', '至少要在 add/update/remove 中提供一个画框操作。')
-  return { instanceId: args.instanceId, expectedRevision: args.expectedRevision, add, update, remove }
+    return { instanceId: args.instanceId, expectedRevision: args.expectedRevision, add, update, remove }
   }
   if (kind === 'generate') {
     const mode = args.mode === undefined ? 'revision' : args.mode
@@ -930,7 +946,7 @@ function projectReceipt(name, args, value) {
       'idempotentReplay', 'cancelled', 'alreadyTerminal', 'message', 'note']), generation }
   }
   if (value.verified !== true || value.verification?.allPassed !== true) return value
-  const receipt = pick(value, ['instanceId', 'revision', 'version', 'fieldVersions', 'changed', 'summary', 'changes',
+  const receipt = pick(value, ['instanceId', 'revision', 'version', 'fieldVersions', 'changed', 'skipped', 'skipReason', 'summary', 'changes',
     'verified', 'warning', 'generated', 'scope', 'settingsVersion', 'boxCount', 'fields', 'appliedEdits', 'ok'])
   receipt.verification = { allPassed: true }
   if (value.persistence) receipt.persistence = pick(value.persistence, ['draftSaved', 'persisted'])
@@ -1295,7 +1311,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_update_boxes',
-      '仅改画框，需可读写。还改正文或设置时首选 moss_workbench_apply_patch。先读 canvas、prompt.boxes；按同版原索引（从 1 起），禁止冲突或越界。非文字框填 desc、text 留空。可撤销，不生图；完整框列表用 full。',
+      '仅局部改框，需可读写。整套换框或还改正文、设置用 moss_workbench_apply_patch。按同版原索引操作，新增用 add，禁止越界。非文字框填 desc、text 留空。可撤销，不生图；完整框列表用 full。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1320,7 +1336,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
           },
           update: {
             type: 'array', maxItems: 50,
-            description: '按读取回执的 index（从 1 开始）完整替换对应画框；没有更新传 []。',
+            description: '仅替换已有框，index 为原索引（从 1 起）；新增用 add。',
             items: {
               type: 'object', additionalProperties: false,
               required: ['index', 'kind', 'x', 'y', 'width', 'height', 'desc', 'text', 'rotation', 'palette'],
@@ -1404,15 +1420,19 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const { instanceId, expectedRevision, add, update, remove } = props('update_boxes')
   definitions.push(make(
     'moss_workbench_apply_patch',
-    '可读写时，正文、画框、全局生成设置中同时改两类以上，首选本工具一次提交，不拆单。先取相关版本；整段重写用 replace_all。空操作填 []，LoRA、画布另改。冲突整批拒绝，可一次撤销，不自动生图；verified 后用新 revision。',
+    '可读写时，整套换框或同时改正文、画框、全局设置中的两类以上，首选本工具一次提交。先取版本，空数组填 []，LoRA、画布另改。冲突整批拒绝，可一次撤销，不生图；verified 后用新 revision。',
     {
       type: 'object', additionalProperties: false, required: ['instanceId', 'expectedRevision'],
       properties: {
         instanceId, expectedRevision, edits: { ...props('edit_prompt').edits, minItems: 0 }, add, update, remove,
+        boxesMode: { type: 'string', enum: ['patch', 'replace_all'], default: 'patch',
+          description: '默认 patch 局部增删改。仅明确重做全部布局时用 replace_all，未列旧框将移除，add/update/remove 须空。' },
+        boxes: { type: 'array', maxItems: 200, items: add.items,
+          description: '整套替换：按最终顺序给出全部 1–200 框，不带 index；非文字框 text 留空。局部改传 []。' },
         settingsVersion: { type: 'string', description: '改全局设置才填 settings.generation.version 或可复用的 workspace.settingsVersion；否则留空。' },
         settings: {
           type: 'array', maxItems: PATCH_SETTINGS.length,
-          description: '只列改动项，value 为字符串，数字用十进制。模型/采样器须在 full 的 available 里。',
+          description: '仅列改动，值用字符串、数字用十进制。模型/采样器选自 full 的 available。相同值记入 skipped。',
           items: { type: 'object', additionalProperties: false, required: ['key', 'value'], properties: {
             key: { type: 'string', enum: PATCH_SETTINGS }, value: { type: 'string' },
           } },

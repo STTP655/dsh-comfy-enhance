@@ -2101,6 +2101,9 @@ window.__ModuleLoader__.load({
       const removals = Array.isArray(plan && plan.remove) ? plan.remove : []
       const canvasWidth = Math.round(Number(size.width))
       const canvasHeight = Math.round(Number(size.height))
+      if (!Number.isSafeInteger(canvasWidth) || !Number.isSafeInteger(canvasHeight) || canvasWidth < 1 || canvasHeight < 1) {
+        throw collabError('INVALID_BOX', '无法确认画布尺寸，未修改画框。')
+      }
       const normalizeKind = (value) => {
         if (value !== 'object' && value !== 'character' && value !== 'text') {
           throw collabError('INVALID_BOX', '画框 kind 只能是 object、character 或 text。')
@@ -2148,11 +2151,29 @@ window.__ModuleLoader__.load({
           },
         }
       }
+      if (Object.hasOwn(plan, 'replaceAll')) {
+        const list = plan.replaceAll
+        if (Object.keys(plan).length !== 1 || !Array.isArray(list) || !list.length || list.length > 200) {
+          throw collabError('INVALID_BOX', '整套换框仅接受 1–200 个最终画框，不得混用局部增删改。')
+        }
+        // New positions never inherit ids, text or metadata from the old frames.
+        const allowed = ['kind', 'x', 'y', 'width', 'height', 'rotation', 'desc', 'text', 'palette']
+        const boxes = Array.from(list, (item, i) => {
+          if (!item || Object.keys(item).some(key => !allowed.includes(key))) {
+            throw collabError('INVALID_BOX', '整套换框的第 ' + (i + 1) + ' 个画框无效或含 index 等额外字段。')
+          }
+          return normalize(item, null)
+        })
+        if (JSON.stringify(collabBoxViews(boxes)) === JSON.stringify(collabBoxViews(original))) {
+          throw collabError('NO_CHANGE', '整套画框与原布局相同，整批未写入。')
+        }
+        return { boxes, summary: { mode: 'replace_all', beforeCount: original.length, afterCount: boxes.length } }
+      }
       const next = original.map((box) => ({ ...box, metadata: { ...(box.metadata || {}) } }))
       const touched = new Set()
       for (const update of updates) {
         if (!Number.isInteger(update.index) || update.index < 0 || update.index >= original.length) {
-          throw collabError('INVALID_BOX_INDEX', 'update.index 超出当前画框范围；索引以本次 expectedRevision 的读取结果为准。')
+          throw collabError('INVALID_BOX_INDEX', '当前只有 ' + original.length + ' 个画框；新增用 add，不要在 update 中编造新索引。整套重做用 moss_workbench_apply_patch 的 boxesMode: "replace_all" 和 boxes。')
         }
         if (touched.has(update.index)) throw collabError('INVALID_BOX', '同一画框在一次批量里只能更新一次。')
         touched.add(update.index)
@@ -2202,7 +2223,7 @@ window.__ModuleLoader__.load({
       })
     }
 
-    function collabValidateSettingsPatch(models, changes, options) {
+    function collabValidateSettingsPatch(models, changes, options, allowUnchanged = false) {
       if (!changes || typeof changes !== 'object' || Array.isArray(changes)) throw collabError('INVALID_SETTING', 'changes 必须是对象。')
       const keys = Object.keys(changes)
       const allowed = ['steps', 'cfg', 'sampler', 'scheduler', 'seedMode', 'seed', 'unet', 'clip', 'vae', 'loras']
@@ -2287,7 +2308,7 @@ window.__ModuleLoader__.load({
           return { name, strength }
         })
       }
-      if (JSON.stringify(nextModels) === JSON.stringify(models || {})) {
+      if (!allowUnchanged && JSON.stringify(nextModels) === JSON.stringify(models || {})) {
         throw collabError('NO_CHANGE', '这些设置与当前值相同，没有变化可应用。')
       }
       return nextModels
@@ -23768,7 +23789,7 @@ window.__ModuleLoader__.load({
         }
         if (expanded.has('prompt.boxes')) {
           result['prompt.boxes'] = collabBoxViews(latest.boxes)
-          result.boxesNote = 'index 是当前 revision 下从 1 开始的数组顺序。多类修改首选 moss_workbench_apply_patch，仅改框用 moss_workbench_update_boxes。object/character 填 desc、text 留空；文字框填 text，desc 可作图注。'
+          result.boxesNote = '原索引从 1 起，新增用 add。整套换框或多类修改用 moss_workbench_apply_patch；仅局部改框用 moss_workbench_update_boxes。object/character 填 desc、text 留空；文字框填 text，desc 可作图注。'
         }
         if (expanded.has('prompt.preset')) {
           const preset = latest.activePreset
@@ -24004,12 +24025,23 @@ window.__ModuleLoader__.load({
         }
         let summary
         if (args.boxes) {
-          const plan = collabBoxPlan(args.boxes)
+          const plan = Object.hasOwn(args.boxes, 'replaceAll') ? args.boxes : collabBoxPlan(args.boxes)
           const applied = collabApplyBoxOperations(target.boxes, target.size, plan)
           patch.boxes = applied.boxes
           summary = applied.summary
         }
-        if (args.changes) patch.canvasModels = collabValidateSettingsPatch(target.canvasModels, args.changes, options)
+        const changed = [], skipped = []
+        const settingValue = (models, key) => ['unet', 'clip', 'vae'].includes(key) ? models?.[key] : models?.sampling?.[key]
+        if (args.changes) {
+          // Check *all* settings, including model availability and seed/mode
+          // dependencies, before considering a normalized value redundant.
+          const models = collabValidateSettingsPatch(target.canvasModels, args.changes, options, true)
+          for (const key of Object.keys(args.changes)) {
+            if (settingValue(models, key) === settingValue(target.canvasModels, key)) skipped.push(key)
+            else changed.push(key)
+          }
+          if (changed.length) patch.canvasModels = models
+        }
         const keys = Object.keys(patch)
         if (!keys.length) throw collabError('NO_CHANGE', '没有要应用的修改。')
         const before = Object.fromEntries(keys.map(key => [key, target[key]]))
@@ -24029,13 +24061,14 @@ window.__ModuleLoader__.load({
         }
         const verified = verification.fieldsMatch && verification.revisionMatches
         verification.allPassed = verified
-        const changed = Object.keys(args.changes || {})
         const lines = []
         const whole = (args.edits || []).filter(edit => edit.operation === 'replace_all')
         if (whole.length) lines.push('整段重写：' + whole.map(edit => edit.field === 'summary' ? '整图描述' : '负面提示词').join('、') + '。')
         if (fields.length && args.edits.length > whole.length) lines.push('提示词局部替换 ' + (args.edits.length - whole.length) + ' 处。')
-        if (summary) lines.push('画框：新增 ' + summary.added + '，更新 ' + summary.updated + '，删除 ' + summary.removed + '。')
+        if (summary?.mode === 'replace_all') lines.push('整套替换画框：' + summary.beforeCount + ' → ' + summary.afterCount + ' 个。')
+        else if (summary) lines.push('画框：新增 ' + summary.added + '，更新 ' + summary.updated + '，删除 ' + summary.removed + '。')
         if (changed.length) lines.push('全局生成偏好：' + changed.join('、') + '，会影响后续工作流。')
+        if (skipped.length) lines.push('已跳过相同设置：' + skipped.join('、') + '。')
         const result = {
           ok: verified, generated: false, verified, verification, persistence,
           instanceId: actual.instanceId, revision: actual.revision, fields, changed, summary,
@@ -24043,10 +24076,13 @@ window.__ModuleLoader__.load({
           settingsVersion: collabSettingsVersion(actual.canvasModels), boxCount: (actual.boxes || []).length,
         }
         if (fields.length) result.appliedEdits = args.edits.length
+        if (skipped.length) {
+          result.skipped = skipped
+          result.skipReason = 'unchanged'
+        }
         if (changed.length) {
           result.scope = 'global MOSS workbench preference'
-          result.changes = Object.fromEntries(changed.map(key => [key, ['unet', 'clip', 'vae'].includes(key)
-            ? actual.canvasModels[key] : actual.canvasModels.sampling[key]]))
+          result.changes = Object.fromEntries(changed.map(key => [key, settingValue(actual.canvasModels, key)]))
         }
         if (!verified) {
           result.error = { code: 'VERIFY_FAILED', message: '写后校验失败，请读取当前状态核对，不要盲目重复修改。' }

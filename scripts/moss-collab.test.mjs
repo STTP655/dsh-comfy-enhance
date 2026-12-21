@@ -562,3 +562,213 @@ test('no edit or read pastes long original text when using outline and replace_a
   b.api.undoLastAgentChange()
   assert.equal(b.state.summary, initial)
 })
+
+// The two long-retry cases use synthetic boxes, not saved user prompts.
+function layout(count) {
+  return Array.from({ length: count }, (_, i) => ({ ...box, x: i % 8 * 100, y: Math.floor(i / 8) * 50,
+    kind: i === 0 ? 'character' : i === 1 ? 'text' : 'object', desc: '新布局-' + i,
+    text: i === 1 ? '测试' : '', palette: ['#112233'], rotation: i % 90 }))
+}
+function withFrames(count) {
+  const b = board()
+  b.state.boxes = Array.from({ length: count }, (_, i) => ({ ...b.state.boxes[i % 12], localId: i }))
+  b.state.guides = [{ x: 140 }]
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  return b
+}
+async function newCard(b) {
+  const plan = await prepare(b)
+  return { ...plan, ...await rewrite(b), add: [], update: [], remove: [], boxesMode: 'replace_all', boxes: layout(19) }
+}
+
+test('merge: unchanged seed mode must not reject a rewrite plus 13 updates and one addition', async () => {
+  const b = withFrames(13), before = structuredClone(b.state), args = { ...await prepare(b), ...await rewrite(b) }
+  let writes = 0
+  b.context.pluginPrefs.set = b.context.setCanvasModels = () => { writes++ }
+  args.settings = [{ key: 'seedMode', value: 'fixed' }]
+  args.update = layout(13).map((item, i) => ({ ...item, index: i + 1 }))
+  args.remove = []
+  const ack = await b.invoke('apply_patch', args)
+  assert.equal(ack.verified, true, JSON.stringify(ack))
+  assert.equal(ack.boxCount, 14)
+  assert.equal(b.state.summary, args.edits[0].newText)
+  assert.deepEqual(ack.changed, [])
+  assert.deepEqual(ack.skipped, ['seedMode'])
+  assert.equal(ack.skipReason, 'unchanged')
+  assert.equal(ack.settingsVersion, args.settingsVersion)
+  assert.equal(ack.scope, undefined)
+  assert.deepEqual(ack.persistence, { draftSaved: true })
+  assert.equal(b.undo.length, 1)
+  assert(!('canvasModels' in b.undo[0].before))
+  b.api.undoLastAgentChange()
+  assert.equal(writes, 0)
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+test('replace layout: 15 to 19 frames, text and settings in one verified write and one undo', async () => {
+  const b = withFrames(15), before = structuredClone(b.state), plan = await newCard(b)
+  const ack = await b.invoke('apply_patch', plan)
+  assert.equal(ack.verified, true, JSON.stringify(ack))
+  assert.equal(ack.boxCount, 19)
+  assert.equal(ack.summary.mode, 'replace_all')
+  assert.equal(ack.summary.beforeCount, 15)
+  assert.equal(ack.summary.afterCount, 19)
+  assert.equal(ack.generated, false)
+  assert.equal(b.state.summary, plan.edits[0].newText)
+  assert.equal(b.state.canvasModels.sampling.cfg, 4.5)
+  assert.deepEqual(ack.persistence, { draftSaved: true, persisted: true })
+  assert.deepEqual(b.context.readDraft().boxes, structuredClone(b.state.boxes))
+  assert.deepEqual(b.state.guides, before.guides)
+  assert.equal(b.state.boxes[0].metadata.character, true)
+  assert.equal(b.state.boxes[1].metadata.text, '测试')
+  assert.equal(b.state.boxes[18].metadata.desc, '新布局-18')
+  assert.equal(b.state.boxes[0].localId, undefined)
+  assert(!JSON.stringify(ack).includes('新布局-'))
+  assert.equal(b.calls.filter(k => k === 'apply_patch').length, 1)
+  assert.equal(b.undo.length, 1)
+  assert.equal((await b.invoke('apply_patch', plan)).error.code, 'STALE_REVISION')
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+  assert.deepEqual(b.context.readDraft().boxes, before.boxes)
+})
+
+test('delta updates never interpret indexes 16–19 as additions to 15 frames', async () => {
+  const b = withFrames(15), before = structuredClone(b.state), plan = await prepare(b)
+  const update = layout(19).map((item, i) => ({ ...item, index: i + 1 }))
+  const ack = await b.invoke('apply_patch', { ...plan, add: [], update, remove: [] })
+  assert.equal(ack.error?.code, 'INVALID_BOX_INDEX')
+  assert.deepEqual(b.state, before)
+  assert.equal(b.undo.length, 0)
+})
+
+test('replacement is opt-in on the merged tool; delta contracts remain available', async () => {
+  const b = board(), p = b.tools.apply_patch.parameters.properties
+  assert.deepEqual(p.boxesMode.enum, ['patch', 'replace_all'])
+  assert.equal(p.boxesMode.default, 'patch')
+  assert.equal(p.boxes.maxItems, 200)
+  assert.deepEqual(p.boxes.items, p.add.items)
+  assert(!('index' in p.boxes.items.properties))
+  const args = await prepare(b)
+  assert.equal((await b.invoke('update_boxes', { ...args, boxesMode: 'replace_all', boxes: layout(2) })).error.code, 'INVALID_ARGS')
+  const ack = await b.invoke('apply_patch', { ...args, boxesMode: 'patch', boxes: [] })
+  assert(ack.verified)
+  assert.deepEqual(ack.summary, { beforeCount: 12, added: 1, updated: 1, removed: 1, afterCount: 12 })
+})
+
+test('compare validated values, report only effective changes, and undo those once', async () => {
+  const b = board(), before = structuredClone(b.state), a = await newCard(b)
+  a.responseMode = 'full'
+  a.settings = [
+    { key: 'cfg', value: '5.00' }, { key: 'seedMode', value: 'fixed' }, { key: 'seed', value: '012' },
+    { key: 'unet', value: ' base ' }, { key: 'sampler', value: ' euler ' }, { key: 'scheduler', value: 'simple' },
+  ]
+  const ack = await b.invoke('apply_patch', a)
+  assert(ack.verified, JSON.stringify(ack))
+  assert.deepEqual(ack.changed, ['seed', 'scheduler'])
+  assert.deepEqual(ack.skipped, ['cfg', 'seedMode', 'unet', 'sampler'])
+  assert.deepEqual(ack.changes, { seed: 12, scheduler: 'simple' })
+  assert.equal(ack.persistence.persisted, true)
+  assert.notEqual(ack.settingsVersion, a.settingsVersion)
+  assert.equal(b.state.canvasModels.sampling.seed, 12)
+  assert.equal(b.undo.length, 1)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+test('unchanged-only settings still reject without a write in either tool', async () => {
+  const b = board(), { instanceId, expectedRevision, settingsVersion } = await prepare(b)
+  const settings = [{ key: 'cfg', value: '5' }]
+  const ack = await b.invoke('apply_patch', { instanceId, expectedRevision, settingsVersion, settings })
+  const single = await b.invoke('update_settings', { instanceId, expectedVersion: settingsVersion, changes: { cfg: 5 } })
+  for (const result of [ack, single]) assert.equal(result.error?.code, 'NO_CHANGE')
+  assert.equal(b.state.revision, expectedRevision)
+  assert.equal(b.context.readDraft(), undefined)
+  assert.equal(b.undo.length, 0)
+})
+
+for (const [title, change, code = 'INVALID_ARGS'] of [
+  ['missing mode', a => { delete a.boxesMode }],
+  ['unknown mode', a => { a.boxesMode = 'replace' }],
+  ['delta mode', a => { a.boxesMode = 'patch' }],
+  ['absent list', a => { delete a.boxes }],
+  ['empty list', a => { a.boxes = [] }],
+  ['non-array list', a => { a.boxes = null }],
+  ['201 frames', a => { a.boxes = layout(201) }],
+  ['with add', a => { a.add = [box] }],
+  ['with update', a => { a.update = [{ ...box, index: 1 }] }],
+  ['with remove', a => { a.remove = [1] }],
+  ['index on a new frame', a => { a.boxes[18].index = 1 }],
+  ['invalid angle', a => { a.boxes[18].rotation = 361 }],
+  ['invalid palette', a => { a.boxes[18].palette = ['a', 'b', 'c', 'd', 'e', 'f'] }],
+  ['invalid text', a => { a.boxes[18].text = 'extra' }],
+  ['last frame outside canvas', a => { a.boxes[18].y = 1775 }, 'BOX_OUT_OF_BOUNDS'],
+  ['changed field', a => { a.edits[0].expectedVersion = 'old' }, 'STALE_FIELD'],
+  ['version for unchanged setting still required', a => { a.settingsVersion = 'old' }, 'STALE_SETTINGS'],
+  ['duplicate setting', a => { a.settings.push({ ...a.settings[0] }) }, 'INVALID_SETTING'],
+  ['same seed in random mode', a => { a.settings = [{ key: 'seedMode', value: 'random' }, { key: 'seed', value: '1' }] }, 'SEED_RANDOM_MODE'],
+  ['unavailable current model', (a, b) => {
+    a.settings.push({ key: 'unet', value: 'base' })
+    b.context.fetch = async () => ({ ok: true, json: async () => ({ ok: true, unet: [], samplers: [], schedulers: [] }) })
+  }, 'INVALID_MODEL'],
+  ['user editing frame', (_, b) => { b.state.boxEditing = true }, 'USER_EDITING'],
+  ['access revoked during validation', (a, b) => {
+    a.settings.push({ key: 'unet', value: 'base' })
+    const fetch = b.context.fetch
+    b.context.fetch = () => { b.context.collabAuthRef.current.access = 'read'; return fetch() }
+  }, 'WRITE_NOT_AUTHORIZED'],
+]) test('replacement rejected atomically: ' + title, async () => {
+  const b = withFrames(15), a = await newCard(b)
+  a.settings = [{ key: 'seedMode', value: 'fixed' }]
+  change(a, b)
+  const before = structuredClone(b.state)
+  const ack = await b.invoke('apply_patch', a)
+  assert.equal(ack.error?.code, code, JSON.stringify(ack))
+  assert.deepEqual(b.state, before)
+  assert.equal(b.context.readDraft(), undefined)
+  assert.equal(b.context.canvasModelsRef.current, undefined)
+  assert.equal(b.undo.length, 0)
+})
+
+test('browser independently rejects malformed whole-layout plans before touching text or preferences', async () => {
+  const b = board(), before = structuredClone(b.state), { edits, instanceId, expectedRevision } = await prepare(b)
+  for (const boxes of [{ replaceAll: [] }, { replaceAll: [box], add: [box] }, { replaceAll: [{ ...box, index: 1 }] },
+    { replaceAll: layout(201) }, { replaceAll: [{ ...box, width: 5 }] }]) {
+    const res = await b.api.collabExecuteCommand({ ...auth, kind: 'apply_patch', args: { instanceId, expectedRevision, edits, boxes } })
+    assert.equal(res.error?.code, 'INVALID_BOX')
+    assert.equal(b.undo.length, 0)
+    assert.deepEqual(b.state, before)
+  }
+})
+
+test('whole-layout only: 0 to 200 to 1, no accidental clear or stale undo', async () => {
+  const b = withFrames(0), a = { instanceId: 'desk', expectedRevision: b.state.revision, boxesMode: 'replace_all', boxes: layout(200) }
+  const add = await b.invoke('apply_patch', a)
+  assert.equal(add.summary.afterCount, 200)
+  a.expectedRevision = add.revision
+  assert.equal((await b.invoke('apply_patch', a)).error.code, 'NO_CHANGE')
+  b.context.writeDraft = () => false
+  const shrink = await b.invoke('apply_patch', { ...a, boxes: layout(1) })
+  assert(shrink.verified && shrink.warning)
+  assert.equal(shrink.persistence.draftSaved, false)
+  assert.equal(shrink.summary.beforeCount, 200)
+  assert.equal(b.state.boxes.length, 1)
+  b.state.boxes[0].metadata.desc = '手动修改'
+  b.api.undoLastAgentChange()
+  assert.equal(b.state.boxes.length, 1)
+  assert.equal(b.state.boxes[0].metadata.desc, '手动修改')
+})
+
+test('reuse generation versions for replacement without another full board read', async () => {
+  const b = generationBoard('random'), a = await newCard(b), { status } = await submit(b)
+  b.finish()
+  const { workspace } = await status()
+  assert.equal(workspace.reusable, true)
+  const reads = b.calls.filter(k => k === 'read').length
+  const ack = await b.invoke('apply_patch', { ...a, expectedRevision: workspace.revision, settingsVersion: workspace.settingsVersion,
+    settings: [{ key: 'seedMode', value: 'random' }] })
+  assert(ack.verified && ack.persistence.draftSaved)
+  assert.equal(ack.summary.afterCount, 19)
+  assert.deepEqual(ack.skipped, ['seedMode'])
+  assert.equal(b.calls.filter(k => k === 'read').length, reads)
+  assert.equal(b.sent.length, 1)
+})
