@@ -422,7 +422,7 @@ function validateWorkspacePatch(args) {
     throw codedError('INVALID_ARGS', 'edits/add/update/remove/settings 必须是数组，设置项不可重复。')
   }
   const plan = { instanceId, expectedRevision }
-  if (edits.length) plan.edits = validateAgentArgs('edit_prompt', { instanceId, edits }).edits
+  if (edits.length) plan.edits = validateAgentArgs('edit_prompt', { instanceId, expectedRevision, edits }).edits
   if (add.length + update.length + remove.length) {
     const boxes = validateAgentArgs('update_boxes', { instanceId, expectedRevision, add, update, remove })
     plan.boxes = { add: boxes.add, update: boxes.update, remove: boxes.remove }
@@ -494,22 +494,35 @@ export function validateAgentArgs(kind, args) {
     if (!Array.isArray(args.edits) || args.edits.length === 0 || args.edits.length > 20) {
       throw codedError('INVALID_ARGS', 'edits 应为 1–20 项替换操作。')
     }
+    const { expectedRevision } = args
+    if (expectedRevision !== undefined && (typeof expectedRevision !== 'string' || expectedRevision.length > 200)) {
+      throw codedError('INVALID_ARGS', 'expectedRevision 应为工作台版本。')
+    }
     for (const edit of args.edits) {
       if (!isObject(edit)) throw codedError('INVALID_ARGS', '每项 edit 必须是对象。')
       if (edit.field !== 'summary' && edit.field !== 'negative') {
-        throw codedError('INVALID_ARGS', '第一版只允许修改 summary（整图描述）或 negative（负面词）正文；画框和预设暂不可写。')
+        throw codedError('INVALID_ARGS', 'edits 只允许修改 summary（整图描述）或 negative（负面词）正文。')
       }
       if (typeof edit.expectedVersion !== 'string' || !edit.expectedVersion) {
         throw codedError('INVALID_ARGS', '每项 edit 必须带 expectedVersion（来自对应字段的读取结果）。')
       }
-      if (typeof edit.oldText !== 'string' || !edit.oldText.length) {
-        throw codedError('INVALID_ARGS', 'oldText 必须是非空字符串。')
-      }
       if (typeof edit.newText !== 'string') throw codedError('INVALID_ARGS', 'newText 必须是字符串。')
-      if (edit.newText === edit.oldText) throw codedError('INVALID_ARGS', 'newText 与 oldText 相同，没有修改可提交。')
       if (edit.newText.length > 200000) throw codedError('INVALID_ARGS', 'newText 过长（最多 200000 字符）。')
+      if (edit.operation === 'replace_all') {
+        if (!expectedRevision?.trim()) throw codedError('INVALID_ARGS', '整段替换必须同时提供顶层 expectedRevision 和字段 expectedVersion。')
+        if ((edit.oldText !== undefined && edit.oldText !== '') || !edit.newText.trim()) {
+          throw codedError('INVALID_ARGS', '整段替换请省略 oldText 或传空串，newText 需为非空完整正文。')
+        }
+        if (args.edits.filter(item => item?.field === edit.field).length !== 1) {
+          throw codedError('EDIT_OVERLAP', '整段替换不能与同一字段的其他操作混用。')
+        }
+      } else {
+        if (edit.operation !== undefined && edit.operation !== 'replace') throw codedError('INVALID_ARGS', 'operation 必须是 replace 或 replace_all。')
+        if (typeof edit.oldText !== 'string' || !edit.oldText.length) throw codedError('INVALID_ARGS', '局部替换需要唯一的非空 oldText。')
+        if (edit.newText === edit.oldText) throw codedError('INVALID_ARGS', 'newText 与 oldText 相同，没有修改可提交。')
+      }
     }
-    return { instanceId: args.instanceId, edits: args.edits.map((edit) => ({ ...edit })) }
+    return { instanceId: args.instanceId, ...(expectedRevision ? { expectedRevision } : {}), edits: args.edits.map(edit => ({ ...edit })) }
   }
   if (kind === 'update_settings') {
     if (typeof args.instanceId !== 'string' || !args.instanceId) {
@@ -662,7 +675,7 @@ export function validateAgentArgs(kind, args) {
       throw codedError('INVALID_ARGS', 'revision 模式需要提供由 moss_workbench_read 返回的 instanceId；只有 current 原样生成模式可以省略它。')
     }
     if (typeof args.expectedRevision !== 'string' || !args.expectedRevision || args.expectedRevision.length > 200) {
-      throw codedError('INVALID_ARGS', 'revision 模式需要 expectedRevision（来自最近一次 moss_workbench_read 顶层 revision）。')
+      throw codedError('INVALID_ARGS', 'revision 模式需要当前画板的 expectedRevision；不能使用旧的提交版本。')
     }
     return { mode, instanceId: args.instanceId, requestId: args.requestId, expectedRevision: args.expectedRevision, waitMs }
   }
@@ -913,12 +926,12 @@ function projectReceipt(name, args, value) {
       'warning', 'note', 'stageUpdated', 'cancelledBy'])
     if (g.submission) generation.submission = pick(g.submission, ['revision', 'inputHash', 'boxCount'])
     if (g.output) generation.output = pick(g.output, ['available', 'reason', 'path', 'imagePath', 'filename', 'hash', 'error', 'warning'])
-    return { ...pick(value, ['ok', 'warning', 'waitTimedOut', 'connectionLost', 'progressNote', 'recoveredReceipt',
+    return { ...pick(value, ['ok', 'workspace', 'warning', 'waitTimedOut', 'connectionLost', 'progressNote', 'recoveredReceipt',
       'idempotentReplay', 'cancelled', 'alreadyTerminal', 'message', 'note']), generation }
   }
   if (value.verified !== true || value.verification?.allPassed !== true) return value
   const receipt = pick(value, ['instanceId', 'revision', 'version', 'fieldVersions', 'changed', 'summary', 'changes',
-    'verified', 'warning', 'generated', 'scope', 'settingsVersion', 'boxCount', 'fields', 'ok'])
+    'verified', 'warning', 'generated', 'scope', 'settingsVersion', 'boxCount', 'fields', 'appliedEdits', 'ok'])
   receipt.verification = { allPassed: true }
   if (value.persistence) receipt.persistence = pick(value.persistence, ['draftSaved', 'persisted'])
   if (Array.isArray(value.applied)) receipt.appliedEdits = value.applied.length
@@ -983,7 +996,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     const validated = validateAgentArgs(kind, args)
     const clean = {
       read: validated,
-      edit_prompt: { instanceId: validated.instanceId, edits: validated.edits },
+      edit_prompt: validated,
       update_settings: {
         instanceId: validated.instanceId,
         expectedVersion: validated.expectedVersion,
@@ -1164,7 +1177,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const definitions = [
     make(
       'moss_workbench_read',
-      '只读已授权 MOSS 工作台。改前取 instanceId、revision、字段 version；长文先用 prompt.outline。只读必要分区；compact 返回可编辑原文，effectiveSuffix 是追加预设；需要完整 effectiveText、settings.generation.available 或诊断时用 full。stage 图片须 read_image(imagePath)。',
+      '只读已授权工作台。按需取 instanceId、revision、字段 version，多类修改首选 moss_workbench_apply_patch。长文可读 prompt.outline 取版本。compact 的 effectiveSuffix 为追加预设；完整 effectiveText 和模型候选用 full。stage 图用 read_image。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1191,13 +1204,14 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_edit_prompt',
-      '需可读写授权。按字段 version 精确替换 summary/negative 正文，勿附固定词。每个 oldText 在原文中须唯一；重叠、版本过期或用户编辑中则全拒。可撤销；verified 且有新 revision 可直接生成，保存失败看 persistence。多类修改用 apply_patch。',
+      '仅改正文，需可读写。还改框或设置时首选 moss_workbench_apply_patch。版本过期、编辑中或重叠则全拒。可撤销；核对 verified、revision 和 persistence。',
       {
         type: 'object',
         additionalProperties: false,
         required: ['instanceId', 'edits'],
         properties: {
-          instanceId: { type: 'string', description: '来自最近一次 moss_workbench_read 返回的当前工作台实例 id。' },
+          instanceId: { type: 'string', description: '当前工作台实例 ID。' },
+          expectedRevision: { type: 'string', description: '整段替换必填当前画板 revision；仅局部替换可留空。' },
           edits: {
             type: 'array',
             minItems: 1,
@@ -1205,12 +1219,13 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
             items: {
               type: 'object',
               additionalProperties: false,
-              required: ['field', 'expectedVersion', 'oldText', 'newText'],
+              required: ['field', 'expectedVersion', 'newText'],
               properties: {
-                field: { type: 'string', enum: ['summary', 'negative'], description: 'summary=整图描述原文；negative=负面提示词原文。固定词预设不包含在原文里，不要重复追加。' },
-                expectedVersion: { type: 'string', description: '对应的 prompt.summary.version 或 prompt.negative.version；任何同字段手动改动都会使版本失效。' },
-                oldText: { type: 'string', description: '修改前原文中的一个精确片段；必须在本字段中唯一出现。' },
-                newText: { type: 'string', description: '替换后的完整片段；不要包含 Markdown 标题、JSON 外壳或未要求的整段改写。' },
+                field: { type: 'string', enum: ['summary', 'negative'] },
+                expectedVersion: { type: 'string', description: '对应正文的 version，亦可取自 prompt.outline。' },
+                operation: { type: 'string', enum: ['replace', 'replace_all'], description: '默认 replace 局部替换。确需重写整个字段才用 replace_all，须顶层 expectedRevision，同字段不得混用。' },
+                oldText: { type: 'string', description: '局部必填唯一原文片段；整段省略或空串，不复述旧文。' },
+                newText: { type: 'string', description: '新片段或整段非空正文，勿附固定词。' },
               },
             },
           },
@@ -1220,14 +1235,14 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_update_settings',
-      '可读写授权后改全局生图偏好，影响其他工作流；不自动生图。先读 settings.generation.version，模型及采样器从 full 的 available 选。随机模式设 seed 必须同时设 fixed。可条件撤销，verified 后可用新 revision。',
+      '仅改全局偏好，影响其他工作流，需可读写。还改正文或画框时首选 moss_workbench_apply_patch（LoRA 除外）。先取 settings.generation.version，候选从 full 的 available 选。随机模式设 seed 须同时设 fixed。不生图。',
       {
         type: 'object',
         additionalProperties: false,
         required: ['instanceId', 'expectedVersion', 'changes'],
         properties: {
-          instanceId: { type: 'string', description: '来自最近一次 moss_workbench_read 返回的工作台实例 id。' },
-          expectedVersion: { type: 'string', description: '来自 settings.generation.version；如果用户在读取后改过任何模型/采样设置，版本会变化并拒绝整批。' },
+          instanceId: { type: 'string', description: '当前工作台实例 ID。' },
+          expectedVersion: { type: 'string', description: '当前设置版本，生图后可取自可复用回执的 settingsVersion。' },
           changes: {
             type: 'object',
             additionalProperties: false,
@@ -1280,14 +1295,14 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_update_boxes',
-      '可读写后先读 canvas 和 prompt.boxes。按同一 revision 下的 1 起始索引增删改；禁止重复或冲突。像素坐标不得越界；object/character 用 desc 且 text 为空，text 框用 text。原子修改、可撤销，不生图。verified 后可用新 revision；完整框列表用 full。',
+      '仅改画框，需可读写。还改正文或设置时首选 moss_workbench_apply_patch。先读 canvas、prompt.boxes；按同版原索引（从 1 起），禁止冲突或越界。非文字框填 desc、text 留空。可撤销，不生图；完整框列表用 full。',
       {
         type: 'object',
         additionalProperties: false,
         required: ['instanceId', 'expectedRevision', 'add', 'update', 'remove'],
         properties: {
-          instanceId: { type: 'string', description: '最近一次 moss_workbench_read 返回的当前工作台 instanceId。' },
-          expectedRevision: { type: 'string', description: '最近一次 read 返回的整体 revision；读取后画板变化会拒绝整批。' },
+          instanceId: { type: 'string', description: '当前工作台实例 ID。' },
+          expectedRevision: { type: 'string', description: '最新画板 revision，非 submission.revision。' },
           add: {
             type: 'array', maxItems: 50,
             description: '新增并追加到列表末尾的画框；没有新增传 []。',
@@ -1326,7 +1341,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_generate',
-      '用户明确要求且开启允许 Agent 生图时提交一次。用 read 或已 verified 的最新 revision。完全原样重抽优先 generate_current。随机种子看 resolvedSeed。回执不确定复用原 requestId；运行中按 generation.id 查，不重提；done 后 read_image(generation.output.imagePath) 验图。',
+      '用户明确要求且允许 Agent 生图时，用 read 或 verified 的最新 revision 提交一次。原样重抽优先 generate_current。随机种子看 resolvedSeed。不确定复用原 requestId；运行中按 generation.id 查。done 后 read_image(generation.output.imagePath) 验图；仅 workspace.reusable=true 可沿用 workspace.revision，否则重读。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1343,7 +1358,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_generate_current',
-      '仅用户明确要求完全原样再生成时用，需允许 Agent 生图。原子捕获当前输入；刚修改或指定版本请用 generate。新请求换 requestId，不确定复用原值。done 后 read_image 验图，超时查同一任务。',
+      '仅用户明确要求原样重抽且允许 Agent 生图时用；刚修改用 generate。不确定复用原 requestId，超时查同一任务。done 后 read_image 验图；仅 workspace.reusable=true 可沿用 workspace.revision。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1357,7 +1372,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_generation_status',
-      '需允许 Agent 生图。用原 instanceId 与 generation.id 继续等待，直到 done/error/cancelled。断线或超时不重发。done 后用 read_image(generation.output.imagePath) 验图；output.path 为落盘路径。full 含计时明细。',
+      '需允许 Agent 生图。按原 instanceId 与 generation.id 等待；断线或超时不重发。done 后 read_image(generation.output.imagePath) 验图，output.path 为落盘路径。仅 workspace.reusable=true 可沿用 workspace.revision。full 含计时。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1389,12 +1404,12 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const { instanceId, expectedRevision, add, update, remove } = props('update_boxes')
   definitions.push(make(
     'moss_workbench_apply_patch',
-    '可读写时合并正文、画框、全局采样/模型设置，一次校验、一次撤销，不自动生图。先读有关分区；edits 同 edit_prompt，画框同 update_boxes；无操作的数组填 []。LoRA、画布另改。任一冲突整批拒绝。只用 verified 的新 revision 生图。',
+    '可读写时，正文、画框、全局生成设置中同时改两类以上，首选本工具一次提交，不拆单。先取相关版本；整段重写用 replace_all。空操作填 []，LoRA、画布另改。冲突整批拒绝，可一次撤销，不自动生图；verified 后用新 revision。',
     {
       type: 'object', additionalProperties: false, required: ['instanceId', 'expectedRevision'],
       properties: {
         instanceId, expectedRevision, edits: { ...props('edit_prompt').edits, minItems: 0 }, add, update, remove,
-        settingsVersion: { type: 'string', description: '改全局设置必填 settings.generation.version；不改可填空串。' },
+        settingsVersion: { type: 'string', description: '改全局设置才填 settings.generation.version 或可复用的 workspace.settingsVersion；否则留空。' },
         settings: {
           type: 'array', maxItems: PATCH_SETTINGS.length,
           description: '只列改动项，value 为字符串，数字用十进制。模型/采样器须在 full 的 available 里。',

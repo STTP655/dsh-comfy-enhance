@@ -63,6 +63,8 @@ function board() {
     calls.push(kind)
     const ack = await api.collabExecuteCommand({ ...auth, kind, args })
     if (!ack.ok) throw Object.assign(new Error(ack.error.message), { code: ack.error.code, toolError: true })
+    // The host must never fetch /history or materialize images in these tests.
+    if (ack.result.generation?.status === 'done') ack.result.generation.output = { filename: 'mock.png', imagePath: 'mock.png' }
     return ack.result
   })
   const invoke = async (name, args) => render(tools[name], args, await tools[name].execute(args))
@@ -322,4 +324,241 @@ test('tags do not conceal effective text divergence or reuse another slice; orig
   assert(compact.length < 0.7 * JSON.stringify(raw, null, 2).length)
   const full = render(b.tools.read, { ...readArgs, responseMode: 'full' }, raw)
   assert.deepEqual(full, raw)
+})
+
+test('tool descriptions route mixed edits to the unambiguous workbench tool', () => {
+  const { tools } = board()
+  for (const name of ['read', 'edit_prompt', 'update_boxes', 'update_settings']) {
+    assert.match(tools[name].description, /moss_workbench_apply_patch/)
+  }
+  for (const name of ['apply_patch', 'edit_prompt']) {
+    const { edits, expectedRevision } = tools[name].parameters.properties
+    assert(expectedRevision)
+    assert.deepEqual(edits.items.properties.operation.enum, ['replace', 'replace_all'])
+    assert(!edits.items.required.includes('oldText'))
+    assert(edits.items.required.includes('expectedVersion'))
+  }
+})
+
+async function rewrite(b, field = 'summary', newText = '水彩花园') {
+  const r = await b.invoke('read', { parts: ['prompt.outline'] })
+  return { instanceId: r.instanceId, expectedRevision: r.revision,
+    edits: [{ field, expectedVersion: r['prompt.outline'][field].version, operation: 'replace_all', newText }] }
+}
+
+test('standalone whole-field rewrite from outline needs no old text, keeps preset, undo and privacy', async () => {
+  const b = board(), before = structuredClone(b.state)
+  const args = await rewrite(b)
+  const full = await b.invoke('edit_prompt', { ...args, responseMode: 'full' })
+  assert.equal(full.verified, true, JSON.stringify(full))
+  assert.equal(full.appliedEdits, 1)
+  assert.equal(full.persistence.draftSaved, true)
+  assert(!JSON.stringify(full).includes(before.summary))
+  assert.equal(b.state.negative, before.negative)
+  assert.equal(b.state.effectiveSummary, '水彩花园, 插画')
+  assert.equal(full.revision, b.state.revision)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+test('whole negative + local summary + boxes + global settings commit and undo once', async () => {
+  const b = board(), before = structuredClone(b.state)
+  const args = await prepare(b), negative = await rewrite(b, 'negative', '模糊')
+  args.edits.push({ ...negative.edits[0], oldText: '' })
+  const result = await b.invoke('apply_patch', args)
+  assert.equal(result.verified, true, JSON.stringify(result))
+  assert.equal(result.appliedEdits, 2)
+  assert.equal(result.generated, false)
+  assert.deepEqual(result.persistence, { draftSaved: true, persisted: true })
+  assert.equal(b.state.negative, '模糊')
+  assert.equal(b.state.summary, '蓝色花朵与白色背景')
+  assert.equal(b.state.canvasModels.sampling.cfg, 4.5)
+  assert.equal(b.undo.length, 1)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
+})
+
+for (const [label, code, change] of [
+  ['missing revision', 'INVALID_ARGS', a => { delete a.expectedRevision }],
+  ['missing field version', 'INVALID_ARGS', a => { delete a.edits[0].expectedVersion }],
+  ['stale board', 'STALE_REVISION', a => { a.expectedRevision = 'old' }],
+  ['stale field', 'STALE_FIELD', a => { a.edits[0].expectedVersion = 'old' }],
+  ['blank replacement', 'INVALID_ARGS', a => { a.edits[0].newText = '   ' }],
+  ['same value', 'NO_CHANGE', (a, b) => { a.edits[0].newText = b.state.summary }],
+  ['ambiguous old text', 'INVALID_ARGS', a => { a.edits[0].oldText = '花' }],
+  ['implicit overwrite', 'INVALID_ARGS', a => { delete a.edits[0].operation }],
+  ['unknown operation', 'INVALID_ARGS', a => { a.edits[0].operation = 'overwrite' }],
+  ['mixed same field', 'EDIT_OVERLAP', a => { a.edits.unshift({ ...a.edits[0], operation: 'replace', oldText: '花' }) }],
+  ['duplicate whole field', 'EDIT_OVERLAP', a => { a.edits.push(a.edits[0]) }],
+  ['user focused', 'USER_EDITING', (_, b) => { b.context.summaryFocusedRef.current = true }],
+  ['read only', 'WRITE_NOT_AUTHORIZED', (_, b) => { b.context.collabAuthRef.current.access = 'read' }],
+]) test('whole rewrite fails closed in both tools: ' + label, async () => {
+  for (const name of ['edit_prompt', 'apply_patch']) {
+    const b = board(), before = structuredClone(b.state)
+    const args = { ...(name === 'apply_patch' ? await prepare(b) : {}), ...await rewrite(b) }
+    change(args, b)
+    const result = await b.invoke(name, args)
+    assert.equal(result.error?.code, code, name + ': ' + JSON.stringify(result))
+    assert.deepEqual(b.state, before)
+    assert.equal(b.undo.length, 0)
+  }
+})
+
+test('whole rewrite after competing changes cannot use a still-valid field version', async () => {
+  const b = board(), args = await rewrite(b)
+  b.state.boxes[0].x += 10
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  assert.equal((await b.invoke('edit_prompt', args)).error.code, 'STALE_REVISION')
+  assert.equal(b.undo.length, 0)
+  b.state.negative = ''
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  assert((await b.invoke('edit_prompt', await rewrite(b, 'negative', '模糊'))).verified)
+  b.api.undoLastAgentChange()
+  assert.equal(b.state.negative, '')
+})
+
+// Use the shipped runtime, executor and host together. Only the transport,
+// scheduler, layout builder and workbench UI/storage are fixtures.
+const runtimeSource = [
+  section('    function appendPresetText(', '    function getMossCollabInstanceId('),
+  section('    const mossCollabRuntime = (() => {', '    const mossMirrorStore = (() => {'),
+  'mossCollabRuntime',
+].join('\n')
+function generationBoard(seedMode = 'fixed') {
+  const b = board(), c = b.context, sent = []
+  c.collabAuthRef.current.allowGenerate = true
+  b.state.canvasModels.sampling.seedMode = seedMode
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  let job = null
+  const runtime = runInNewContext(runtimeSource, {
+    getMossCollabInstanceId: () => auth.instanceId,
+    pluginPrefs: { get: () => ({ mossAgentAccess: 'write', mossAgentAllowGenerate: true }), set: c.pluginPrefs.set },
+    jobStore: { subscribe: noop, get: () => job, start: id => { job = { id, status: 'running' } } },
+    buildMossLayout: () => ({}), describeError: String,
+    fetch: async (url, options) => {
+      assert.equal(url, '/plugin/comfy-canvas/generate')
+      sent.push(JSON.parse(options.body))
+      return { ok: true, json: async () => ({ ok: true, promptId: 'mock-' + sent.length }) }
+    },
+  })
+  Object.assign(runtime, { file: auth.workflowFile, loadGeneration: auth.loadGeneration,
+    authRef: c.collabAuthRef, latestRef: c.collabLatestRef })
+  c.mossCollabRuntime = runtime
+  const finish = (status = 'done') => {
+    job = { id: job.id, status, imageUrl: 'mock:' + job.id }
+    runtime.onTrackedJob(job)
+  }
+  return { ...b, runtime, sent, finish }
+}
+async function submit(b, mode = 'revision') {
+  const args = { requestId: 'mock-req-1', waitMs: 0 }
+  const name = mode === 'current' ? 'generate_current' : 'generate'
+  if (mode === 'revision') Object.assign(args, { instanceId: auth.instanceId, expectedRevision: b.state.revision })
+  const started = await b.invoke(name, args)
+  assert.equal(started.generation?.status, 'running', JSON.stringify(started))
+  assert.equal(started.workspace, undefined)
+  const query = { instanceId: auth.instanceId, generationId: started.generation.id, waitMs: 0 }
+  return { query, status: () => b.invoke('generation_status', query), replay: () => b.invoke(name, args) }
+}
+for (const seed of ['fixed', 'random']) for (const mode of ['current', 'revision']) {
+  test('post-image version permits immediate mixed patch: ' + seed + '/' + mode, async () => {
+    const b = generationBoard(seed), plan = await prepare(b), old = b.state.revision
+    const { status, query, replay } = await submit(b, mode)
+    assert.equal(b.sent[0].models.sampling.seed, b.state.canvasModels.sampling.seed)
+    b.finish()
+    const done = await status(), w = done.workspace
+    assert.equal(done.generation.submission.revision, old)
+    assert.equal(w.reusable, true, JSON.stringify(done))
+    assert.equal(w.stageUpdated, true)
+    assert.equal(w.revision, b.state.revision)
+    assert.notEqual(w.revision, old)
+    assert.equal(w.instanceId, auth.instanceId)
+    assert.equal(JSON.stringify(done).includes(b.state.summary), false)
+    assert.deepEqual((await b.invoke('generation_status', { ...query, responseMode: 'full' })).workspace, w)
+    assert.deepEqual((await replay()).workspace, w)
+    assert.equal((await b.invoke('apply_patch', plan)).error.code, 'STALE_REVISION')
+    const result = await b.invoke('apply_patch', { ...plan, expectedRevision: w.revision, settingsVersion: w.settingsVersion })
+    assert.equal(result.verified, true, JSON.stringify(result))
+    const stale = await replay()
+    assert.equal(stale.idempotentReplay, true)
+    assert.equal(stale.workspace.reusable, false)
+    assert.equal(stale.workspace.revision, undefined)
+    assert.equal((await status()).workspace.reusable, false)
+    assert.equal(b.sent.length, 1)
+  })
+}
+for (const [reason, mutate] of [
+  ['manual prompt', b => { b.state.summary = '用户改词' }],
+  ['boxes', b => { b.state.boxes[0].x++ }],
+  ['model', b => { b.state.canvasModels.sampling.steps++ }],
+  ['reference', b => { b.state.referenceUrl = 'mock:user' }],
+  ['editing', b => { b.state.boxEditing = true }],
+  ['workflow', b => { b.runtime.file = 'another' }],
+  ['reload', b => { b.state.loadGeneration = 'another' }],
+  ['permission', b => { b.runtime.allowGenerate = false }],
+  ['disconnect and rebind', b => { b.runtime.loopId++ }],
+]) test('done does not overwrite a changed board: ' + reason, async () => {
+  const b = generationBoard('random'), { status } = await submit(b)
+  mutate(b)
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  const before = structuredClone(b.state)
+  b.finish()
+  b.runtime.allowGenerate = true
+  const done = await status()
+  assert.equal(done.generation.status, 'done')
+  assert.equal(done.generation.stageUpdated, false)
+  assert.equal(done.workspace.reusable, false)
+  assert(done.workspace.reason)
+  assert(!('revision' in done.workspace) && !('settingsVersion' in done.workspace))
+  assert.deepEqual(structuredClone(b.state), before)
+  assert.equal(b.sent.length, 1)
+})
+
+test('failed job never hands out a workspace revision', async () => {
+  const b = generationBoard(), { status } = await submit(b)
+  b.finish('error')
+  const failed = await status()
+  assert.equal(failed.generation.status, 'error')
+  assert.equal(failed.workspace, undefined)
+})
+
+test('long wait, status, lookup and terminal cancellation agree without resubmitting', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
+  const b = generationBoard('random')
+  const args = { ...generate, expectedRevision: b.state.revision }
+  const pending = b.invoke('generate', args)
+  await new Promise(resolve => setImmediate(resolve))
+  b.finish()
+  t.mock.timers.tick(400)
+  const result = await pending
+  assert(result.workspace.reusable)
+  assert.equal(result.workspace.revision, b.state.revision)
+  assert.deepEqual(b.calls, ['generate', 'generation_status'])
+  const lookup = async () => (await b.api.collabExecuteCommand({ ...auth, kind: 'generation_lookup', args })).result
+  assert.equal((await lookup()).workspace.revision, result.workspace.revision)
+  const cancel = { instanceId: args.instanceId, generationId: result.generation.id }
+  const stopped = await b.invoke('cancel_generation', cancel)
+  assert.equal(stopped.cancelled, false)
+  assert.deepEqual(stopped.workspace, result.workspace)
+  b.state.referenceUrl = 'mock:user'
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  assert.equal((await lookup()).workspace.reusable, false)
+  assert.equal((await b.invoke('cancel_generation', cancel)).workspace.revision, undefined)
+  assert.equal(b.sent.length, 1)
+})
+
+test('no edit or read pastes long original text when using outline and replace_all', async () => {
+  const b = board()
+  b.state.summary = '原始长文。'.repeat(1000)
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  const initial = b.state.summary
+  const args = await rewrite(b)
+  assert(JSON.stringify(args).length < 300)
+  assert(!('oldText' in args.edits[0]))
+  const result = await b.invoke('apply_patch', args)
+  assert(result.verified)
+  assert(!JSON.stringify(result).includes(initial))
+  assert.equal(b.undo[0].before.summary, initial)
+  b.api.undoLastAgentChange()
+  assert.equal(b.state.summary, initial)
 })

@@ -2022,6 +2022,22 @@ window.__ModuleLoader__.load({
               '在读取后已被修改（版本已变化）。请重新读取该字段及版本，再决定是否改写。',
           )
         }
+        // Only the explicit operation replaces an entire field. Resolve the
+        // old text locally after both revision and field checks; never infer
+        // whole-field intent from a missing or empty oldText.
+        if (edit.operation === 'replace_all') {
+          if (edits.filter(item => item?.field === edit.field).length !== 1) {
+            throw collabError('EDIT_OVERLAP', '整段替换不能与同一字段的其他操作混用。')
+          }
+          if ((edit.oldText !== undefined && edit.oldText !== '') || typeof edit.newText !== 'string' ||
+              !edit.newText.trim() || edit.newText.length > 200000) {
+            throw collabError('INVALID_EDITS', '整段替换仅需非空的新正文，不应附带旧文。')
+          }
+          if (edit.newText === current) throw collabError('NO_CHANGE', '正文未变化，整批未写入。')
+          grouped[edit.field].push({ ...edit, oldText: current, start: 0, end: current.length })
+          continue
+        }
+        if (edit.operation !== undefined && edit.operation !== 'replace') throw collabError('INVALID_EDITS', '未知的正文替换方式。')
         if (typeof edit.oldText !== 'string' || !edit.oldText.length) {
           throw collabError('INVALID_EDITS', 'oldText 必须是非空原文片段。')
         }
@@ -2366,9 +2382,48 @@ window.__ModuleLoader__.load({
         runtime.publisher?.flash?.(next)
       }
       runtime.setCanvasModels = (next) => {
-        if (runtime.latestRef && runtime.latestRef.current) runtime.latestRef.current.canvasModels = next
+        const latest = runtime.latestRef?.current
+        if (latest) {
+          latest.canvasModels = next
+          latest.revision = collabWorkspaceRevision(latest)
+        }
         try { pluginPrefs.set('workspaceCanvasModels', next) } catch { /* in-memory state still updated */ }
         runtime.publisher?.models?.(next)
+      }
+      // A random seed and the resulting reference image are the only automatic
+      // changes. Compare the post-seed snapshot before publishing, and the exact
+      // post-image revision on every subsequent status / idempotent replay.
+      function generationTarget(generation, afterImage) {
+        const guard = runtime.submissionSnapshots.get(generation.id)
+        const latest = runtime.latestRef?.current
+        const auth = runtime.authRef?.current
+        if (!guard || !latest || !auth || guard.loopId !== runtime.loopId ||
+            runtime.access !== 'write' || !runtime.allowGenerate || auth.access !== 'write' || !auth.allowGenerate) return null
+        const { snapshot } = guard
+        if (generation.instanceId !== runtime.instanceId || generation.instanceId !== latest.instanceId ||
+            generation.instanceId !== auth.instanceId || generation.instanceId !== snapshot.instanceId ||
+            generation.sessionId !== runtime.sessionId || generation.sessionId !== auth.sessionId ||
+            generation.workflowFile !== runtime.file || generation.workflowFile !== latest.file ||
+            generation.workflowFile !== auth.workflowFile || generation.workflowFile !== snapshot.file ||
+            snapshot.loadGeneration !== runtime.loadGeneration || snapshot.loadGeneration !== latest.loadGeneration ||
+            snapshot.loadGeneration !== auth.loadGeneration) return null
+        if (latest.summaryFocused || latest.negativeFocused || latest.boxEditing || latest.polishBusy ||
+            JSON.stringify(latest.guides || []) !== JSON.stringify(snapshot.guides || [])) return null
+        const expected = afterImage ? guard.completedRevision : guard.postSeedRevision
+        if (!expected || expected === 'w-invalid' || latest.revision !== expected || collabWorkspaceRevision(latest) !== expected) return null
+        if (afterImage && (latest.referenceJobId !== generation.promptId || latest.referenceUrl !== generation.imageUrl)) return null
+        return latest
+      }
+      runtime.generationReceipt = (generation, flags = {}) => {
+        const result = { ok: true, generation: runtime.generationSnapshot(generation), ...flags }
+        if (generation.status !== 'done') return result
+        const latest = generationTarget(generation, true)
+        result.workspace = latest
+          ? { reusable: true, stageUpdated: true, instanceId: latest.instanceId, revision: latest.revision,
+              settingsVersion: collabSettingsVersion(latest.canvasModels) }
+          : { reusable: false, stageUpdated: generation.stageUpdated === true,
+              reason: '工作台已变化或无法确认版本；请重读相关分区，不要沿用提交版本。' }
+        return result
       }
       runtime.generationSnapshot = (generation) => {
         if (!generation) return null
@@ -2417,13 +2472,15 @@ window.__ModuleLoader__.load({
           generation.progress = null
           generation.imageUrl = job.imageUrl || ''
           generation.filename = job.filename || ''
-          const latest = runtime.latestRef && runtime.latestRef.current
-          if (latest && generation.sessionId === runtime.sessionId && generation.workflowFile === (runtime.file || '')) {
+          const latest = generationTarget(generation, false)
+          if (latest && generation.imageUrl) {
             latest.referenceUrl = generation.imageUrl
             latest.referenceSource = 'generated'
             latest.referenceJobId = generation.promptId
             latest.referenceGeneratedAt = now
             latest.revision = collabWorkspaceRevision(latest)
+            generation.stageUpdated = true
+            runtime.submissionSnapshots.get(generation.id).completedRevision = latest.revision
             try { runtime.draftWriter && runtime.draftWriter(latest) } catch { /* storage may be unavailable */ }
             runtime.publisher?.generationStage?.({
               imageUrl: generation.imageUrl,
@@ -2432,7 +2489,7 @@ window.__ModuleLoader__.load({
             })
           } else {
             generation.stageUpdated = false
-            generation.note = '任务已完成，但期间工作台会话/工作流已变化或已关闭，因此没有把旧任务的图覆盖到当前舞台。'
+            generation.note = '任务已完成，但画板、权限或成图状态不满足安全回填条件；未覆盖舞台，请重读。'
           }
           return
         }
@@ -2446,7 +2503,7 @@ window.__ModuleLoader__.load({
       }
       runtime.startGeneration = async (requestId, snapshot, mode = 'revision') => {
         const existing = runtime.findGenerationByRequestId(requestId)
-        if (existing) return { ok: true, generation: runtime.generationSnapshot(existing), idempotentReplay: true }
+        if (existing) return runtime.generationReceipt(existing, { idempotentReplay: true })
         const active = runtime.activeGeneration()
         if (active) {
           throw collabError('GENERATION_BUSY', '当前工作台已有 Agent 发起的生成任务 ' + active.id + '（' + active.status + '）。请先用 generation_status 查看，必要时等待或取消；不要重复提交。')
@@ -2520,7 +2577,9 @@ window.__ModuleLoader__.load({
         }
         // Keep the exact captured input private in memory; status only exposes
         // a small immutable descriptor/hash, not the full prompt again.
-        runtime.submissionSnapshots.set(generation.id, snapshot)
+        runtime.submissionSnapshots.set(generation.id, {
+          snapshot, loopId: runtime.loopId, postSeedRevision: collabWorkspaceRevision(snapshot), completedRevision: null,
+        })
         generation.submission = {
           mode,
           revision: snapshot.revision,
@@ -2552,10 +2611,9 @@ window.__ModuleLoader__.load({
           generation.updatedAt = generation.submittedAt
           generation.status = 'queued'
           generation.message = '已提交，等待生成…'
-          snapshot.revision = collabWorkspaceRevision(snapshot)
           jobStore.start(generation.promptId, 'canvas')
           runtime.onTrackedJob(jobStore.get())
-          return { ok: true, generation: runtime.generationSnapshot(generation) }
+          return runtime.generationReceipt(generation)
         } catch (error) {
           if (generation.status !== 'error') {
             generation.status = 'error'
@@ -2570,13 +2628,13 @@ window.__ModuleLoader__.load({
         const generation = runtime.generations.get(generationId)
         if (!generation) throw collabError('GENERATION_NOT_FOUND', '找不到这个 generationId；它可能属于更早的页面加载或已被清理。请重新读取状态，无法确认时不要重复提交。')
         if (['done', 'error', 'cancelled'].includes(generation.status)) {
-          return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: false, alreadyTerminal: true }
+          return runtime.generationReceipt(generation, { cancelled: false, alreadyTerminal: true })
         }
         if (!generation.promptId) {
           generation.status = 'cancelled'
           generation.completedAt = Date.now()
           generation.message = '提交尚未完成时已取消等待'
-          return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: true, alreadyTerminal: false }
+          return runtime.generationReceipt(generation, { cancelled: true, alreadyTerminal: false })
         }
         try {
           const res = await fetch('/plugin/comfy-status/cancel', {
@@ -2591,9 +2649,9 @@ window.__ModuleLoader__.load({
             const current = jobStore.get()
             if (current && current.id === generation.promptId && ['done', 'error'].includes(current.status)) {
               runtime.onTrackedJob(current)
-              return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: false, alreadyTerminal: true, note: '任务已结束，未执行中断。' }
+              return runtime.generationReceipt(generation, { cancelled: false, alreadyTerminal: true, note: '任务已结束，未执行中断。' })
             }
-            return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: false, alreadyTerminal: false, note: 'ComfyUI 队列里已找不到这个任务，可能刚好结束；请继续查询状态核对。' }
+            return runtime.generationReceipt(generation, { cancelled: false, alreadyTerminal: false, note: 'ComfyUI 队列里已找不到这个任务，可能刚好结束；请继续查询状态核对。' })
           }
           generation.status = 'cancelled'
           generation.cancelledBy = 'agent'
@@ -2601,7 +2659,7 @@ window.__ModuleLoader__.load({
           generation.completedAt = Date.now()
           generation.updatedAt = generation.completedAt
           jobStore.fail('已取消')
-          return { ok: true, generation: runtime.generationSnapshot(generation), cancelled: true, alreadyTerminal: false, removed }
+          return runtime.generationReceipt(generation, { cancelled: true, alreadyTerminal: false, removed })
         } catch (error) {
           throw collabError('CANCEL_FAILED', '取消失败：' + describeError(error))
         }
@@ -23710,7 +23768,7 @@ window.__ModuleLoader__.load({
         }
         if (expanded.has('prompt.boxes')) {
           result['prompt.boxes'] = collabBoxViews(latest.boxes)
-          result.boxesNote = 'index 是当前数组顺序（不是稳定 id），从 1 开始；修改请用 moss_workbench_update_boxes 并以本次 revision 的 index 为准。kind: object/character 用 desc 描述，text 用 text 写可见文字（desc 为可选图注）。object/character 的 text 主标签是 desc 的别名；更新时请使用 desc、text、rotation、palette 字段。'
+          result.boxesNote = 'index 是当前 revision 下从 1 开始的数组顺序。多类修改首选 moss_workbench_apply_patch，仅改框用 moss_workbench_update_boxes。object/character 填 desc、text 留空；文字框填 text，desc 可作图注。'
         }
         if (expanded.has('prompt.preset')) {
           const preset = latest.activePreset
@@ -23973,7 +24031,9 @@ window.__ModuleLoader__.load({
         verification.allPassed = verified
         const changed = Object.keys(args.changes || {})
         const lines = []
-        if (fields.length) lines.push('提示词替换 ' + args.edits.length + ' 处。')
+        const whole = (args.edits || []).filter(edit => edit.operation === 'replace_all')
+        if (whole.length) lines.push('整段重写：' + whole.map(edit => edit.field === 'summary' ? '整图描述' : '负面提示词').join('、') + '。')
+        if (fields.length && args.edits.length > whole.length) lines.push('提示词局部替换 ' + (args.edits.length - whole.length) + ' 处。')
         if (summary) lines.push('画框：新增 ' + summary.added + '，更新 ' + summary.updated + '，删除 ' + summary.removed + '。')
         if (changed.length) lines.push('全局生成偏好：' + changed.join('、') + '，会影响后续工作流。')
         const result = {
@@ -23982,6 +24042,7 @@ window.__ModuleLoader__.load({
           fieldVersions: Object.fromEntries(fields.map(key => [key, collabFieldVersion(key, actual[key])])),
           settingsVersion: collabSettingsVersion(actual.canvasModels), boxCount: (actual.boxes || []).length,
         }
+        if (fields.length) result.appliedEdits = args.edits.length
         if (changed.length) {
           result.scope = 'global MOSS workbench preference'
           result.changes = Object.fromEntries(changed.map(key => [key, ['unet', 'clip', 'vae'].includes(key)
@@ -24064,7 +24125,7 @@ window.__ModuleLoader__.load({
               if (replayMode !== mode || replay.instanceId !== latest.instanceId || (mode === 'revision' && replay.expectedRevision && replay.expectedRevision !== args.expectedRevision)) {
                 throw collabError('REQUEST_ID_CONFLICT', '这个 requestId 已经属于另一个工作台实例、另一份业务请求或另一种生成模式。它不会用于新生成；请核对已有任务，只有确实的新任务才换新 requestId。waitMs 等回执偏好不算新任务。')
               }
-              return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(replay), idempotentReplay: true } }
+              return { ok: true, result: mossCollabRuntime.generationReceipt(replay, { idempotentReplay: true }) }
             }
             if (mode === 'revision' && args.expectedRevision !== latest.revision) {
               throw collabError('STALE_REVISION', '画板在读取后已经变化，本次没有提交生成。请重新读取相关提示词和 revision，确认后再发起。')
@@ -24088,7 +24149,7 @@ window.__ModuleLoader__.load({
             // Never turn a successful submission into a missing receipt.
             const recorded = mossCollabRuntime.findGenerationByRequestId(args.requestId)
             if (recorded) {
-              return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(recorded), recoveredReceipt: true } }
+              return { ok: true, result: mossCollabRuntime.generationReceipt(recorded, { recoveredReceipt: true }) }
             }
             return {
               ok: true,
@@ -24105,21 +24166,26 @@ window.__ModuleLoader__.load({
             if (!auth.allowGenerate) throw collabError('GENERATION_NOT_AUTHORIZED', '用户已关闭「允许 Agent 生图」，不能查询该生成任务。')
             const generation = mossCollabRuntime.findGeneration(args.generationId)
             if (!generation) throw collabError('GENERATION_NOT_FOUND', '找不到这个 generationId；它可能属于更早的页面加载或已被清理。请核对后不要盲目重发。')
-            return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(generation) } }
+            return { ok: true, result: mossCollabRuntime.generationReceipt(generation) }
           }
           if (kind === 'generation_lookup') {
             if (!auth.allowGenerate) throw collabError('GENERATION_NOT_AUTHORIZED', '用户已关闭「允许 Agent 生图」，不能查询该生成任务。')
             const generation = mossCollabRuntime.findGenerationByRequestId(args.requestId)
             if (!generation) throw collabError('GENERATION_NOT_FOUND', '当前页面运行器里没有这个 requestId 的生成记录；可能页面已刷新或被清理。请先查看舞台/相册，不要直接重复提交。')
-            return { ok: true, result: { ok: true, generation: mossCollabRuntime.generationSnapshot(generation), idempotentReplay: true } }
+            return { ok: true, result: mossCollabRuntime.generationReceipt(generation, { idempotentReplay: true }) }
           }
           if (kind === 'cancel_generation') {
             if (!auth.allowGenerate) throw collabError('GENERATION_NOT_AUTHORIZED', '用户已关闭「允许 Agent 生图」，不能取消或管理该生成任务。')
             return { ok: true, result: await mossCollabRuntime.cancelGeneration(args.generationId) }
           }
           if (auth.access !== 'write') throw collabError('WRITE_NOT_AUTHORIZED', '当前只授权只读，不能修改。')
-          if (kind === 'apply_patch') return await applyCollabPatch(command)
+          // A whole-field write always takes the atomic workspace path, even
+          // from the standalone tool. Never return the previous draft in its ACK.
+          if (kind === 'apply_patch' || (kind === 'edit_prompt' && args.edits.some(edit => edit.operation === 'replace_all'))) {
+            return await applyCollabPatch(command)
+          }
           if (kind === 'edit_prompt') {
+            if (args.expectedRevision) currentPatchTarget(command)
             if (args.instanceId !== latest.instanceId) throw collabError('STALE_INSTANCE', '请重新读取 instanceId。')
             if (args.edits.some((edit) => edit.field === 'summary') && summaryFocusedRef.current) {
               throw collabError('USER_EDITING', '用户正在编辑「整图描述」输入框，本次未写入。请等输入框失焦后重新读取原文和版本再试。')
