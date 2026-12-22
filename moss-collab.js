@@ -45,6 +45,7 @@ const READ_PARTS = [
   'settings',
   'all',
 ]
+const isReadTag = value => typeof value === 'string' && /^[a-f0-9]{24}$/.test(value)
 const SETTING_KEYS = ['steps', 'cfg', 'sampler', 'scheduler', 'seed', 'seedMode', 'unet', 'clip', 'vae', 'loras']
 
 function codedError(code, message) {
@@ -641,8 +642,9 @@ export function validateAgentArgs(kind, args) {
       || (boxIndices.length && !args.parts.some(p => ['prompt.boxes', 'prompt.geometry', 'prompts', 'all'].includes(p)))) {
       throw codedError('INVALID_ARGS', 'boxIndices 仅用于读取画框，传 1–200 的索引数组；[] 取全部。')
     }
-    if (!Array.isArray(known) || known.length > 20 || known.some(tag => typeof tag !== 'string' || !/^[a-f0-9]{24}$/.test(tag))) {
-      throw codedError('INVALID_ARGS', 'known 只接受上次读取的 tags 值；首次传 []。')
+    // A copied section name is a cache miss, never a selector or proof of freshness.
+    if (!Array.isArray(known) || known.length > 20 || known.some(tag => !isReadTag(tag) && !READ_PARTS.includes(tag))) {
+      throw codedError('INVALID_ARGS', 'known 首次传 []；复读最多传 20 个 tags 值（24 位小写十六进制），不传分区名或版本号。')
     }
     // Filtering and diffing are presentation-only. Never pass hints to the board.
     const clean = { parts: [...args.parts] }
@@ -1003,7 +1005,11 @@ function projectRead(value, args) {
   delete out.capturedAt
   const tags = {}
   const unchanged = []
-  const known = new Set(args.known || [])
+  const hints = args.known || []
+  const known = new Set(hints.filter(isReadTag))
+  if (hints.some(key => READ_PARTS.includes(key))) {
+    out.knownHint = '已忽略 known 中的分区名，不必重读。复读用 tags 的值；首次或缺原内容传 []。'
+  }
   for (const part of value.parts || []) {
     const raw = out[part]
     if (raw == null || part === 'stage') continue
@@ -1374,7 +1380,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const definitions = [
     make(
       'moss_workbench_read',
-      '只读已授权工作台。按需取 instanceId、revision、字段 version，多类修改首选 moss_workbench_apply_patch。长文可读 prompt.outline 取版本。compact 的 effectiveSuffix 为追加预设；完整 effectiveText 和模型候选用 full。stage 图用 read_image。',
+      '只读已授权画板，取 instanceId、revision、字段版本。混改用 moss_workbench_apply_patch。effectiveSuffix 是追加预设；完整 effectiveText 和模型候选用 full。stage 图用 read_image。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1385,11 +1391,11 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
             minItems: 1,
             maxItems: 20,
             items: { type: 'string', enum: READ_PARTS },
-            description: '新卡重排先读 canvas、prompt.outline，按需加设置，不必取旧框。只看布局用 prompt.geometry。',
+            description: '整套重排：canvas、prompt.outline，按需加 settings.generation，不读旧框。沿用布局才取 prompt.geometry。',
           },
           query: { type: 'string', description: '仅 prompt.search 使用：要查找的原文片段（大小写不敏感，最多返回 20 个命中及上下文）。' },
           boxIndices: { type: 'array', maxItems: 200, items: { type: 'integer', minimum: 1, maximum: 200 }, description: 'prompt.boxes / prompt.geometry 的原索引，[] 取全部。' },
-          known: { type: 'array', maxItems: 20, items: { type: 'string' }, description: '首次 []；compact 传之前保留的 tags 值，仅返回变化分区和 unchanged。' },
+          known: { type: 'array', maxItems: 20, items: { type: 'string' }, description: '该区首次或缺原内容传 []。compact 复读传 tags 的 24 位值，非分区名；命中见 unchanged。' },
           blockKeys: {
             type: 'array',
             items: { type: 'string' },
@@ -1401,7 +1407,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_edit_prompt',
-      '仅改正文，需可读写。还改框或设置时首选 moss_workbench_apply_patch。版本过期、编辑中或重叠则全拒。可撤销；核对 verified、revision 和 persistence。',
+      '仅改正文，需可读写。兼改种子、框或采样用 moss_workbench_apply_patch。过期、编辑中或重叠全拒。可撤销；核对 verified、revision、persistence。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1432,7 +1438,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
     ),
     make(
       'moss_workbench_update_settings',
-      '仅改全局偏好，影响其他工作流，需可读写。还改正文或画框时首选 moss_workbench_apply_patch（LoRA 除外）。先取 settings.generation.version，候选从 full 的 available 选。随机模式设 seed 须同时设 fixed。不生图。',
+      '只改全局偏好，需可读写，影响其他工作流。种子等与正文/框同改用 moss_workbench_apply_patch，LoRA 除外。取 settings.generation.version，候选看 full 的 available。随机设 seed 同传 fixed。不生图。',
       {
         type: 'object',
         additionalProperties: false,
@@ -1601,7 +1607,7 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
   const { instanceId, expectedRevision, add, update, remove } = props('update_boxes')
   definitions.push(make(
     'moss_workbench_apply_patch',
-    '可读写时，移框、整套换框或多类修改首选。先取版本，空操作填 []。LoRA、画布另改。冲突整批拒绝，可一次撤销，不生图。有 repairId 用 moss_workbench_repair_patch；verified 后用新 revision。',
+    '可读写：移框、整套换框或混改。正文和种子同批传 edits、settingsVersion、settings。空操作 []。LoRA、画布另改。冲突全拒，一次撤销，不生图。repairId 用 moss_workbench_repair_patch；verified 后用新 revision。',
     {
       type: 'object', additionalProperties: false, required: ['instanceId', 'expectedRevision'],
       properties: {
@@ -1614,10 +1620,10 @@ export function registerMossAgentTools(ctx, bridge, options = {}) {
           description: '默认 patch 局部增删改。明确整套重做才用 replace_all，未列旧框将移除，add/update/geometry/remove 须空。' },
         boxes: { type: 'array', maxItems: 200, items: add.items,
           description: '整套替换：按最终顺序给出全部 1–200 框，不带 index；非文字框 text 留空。局部改传 []。' },
-        settingsVersion: { type: 'string', description: '改全局设置才填 settings.generation.version 或可复用的 workspace.settingsVersion；否则留空。' },
+        settingsVersion: { type: 'string', description: '改全局设置才填 settings.generation.version 或可复用的 workspace.settingsVersion。' },
         settings: {
           type: 'array', maxItems: PATCH_SETTINGS.length,
-          description: '仅列改动，值用字符串、数字用十进制。模型/采样器选自 full 的 available。相同值记入 skipped。',
+          description: '只列改动，值用字符串，数字用十进制。随机转指定种子同传 seedMode=fixed 和 seed。候选看 full 的 available。同值记入 skipped。',
           items: { type: 'object', additionalProperties: false, required: ['key', 'value'], properties: {
             key: { type: 'string', enum: PATCH_SETTINGS }, value: { type: 'string' },
           } },

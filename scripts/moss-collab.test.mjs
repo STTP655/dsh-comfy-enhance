@@ -174,6 +174,64 @@ test('compact selection preserves original indexes, full data and per-part fresh
   assert.equal((await b.invoke('read', args)).unchanged, undefined)
 })
 
+test('known: partition names from a previous read do not cost another round trip', async () => {
+  const b = withFrames(21), before = structuredClone(b.state)
+  const args = { parts: ['prompt.geometry'], known: ['canvas', 'prompt.outline', 'settings.generation', 'stage'] }
+  const first = await b.invoke('read', args)
+  assert.deepEqual(b.calls, ['read'])
+  assert.equal(first['prompt.geometry'].length, 21)
+  assert.deepEqual(Object.keys(first.tags), ['prompt.geometry'])
+  assert.equal(first.unchanged, undefined)
+  assert.match(first.knownHint, /分区名/)
+  assert(!('stage' in first || 'canvas' in first || 'prompt.boxes' in first))
+  const next = await b.invoke('read', { ...args, known: [first.tags['prompt.geometry']] })
+  assert.deepEqual(next.unchanged, ['prompt.geometry'])
+  assert.equal(next.knownHint, undefined)
+  assert.deepEqual(structuredClone(b.state), before)
+  assert.equal(b.undo.length, 0)
+})
+
+test('known: only a matching value can suppress a section; names never expand parts or the slice', async () => {
+  const b = board(), args = { parts: ['canvas', 'prompt.geometry'], boxIndices: [2] }
+  const first = await b.invoke('read', args)
+  const known = [first.tags.canvas, 'prompt.geometry', 'all']
+  const delta = await b.invoke('read', { ...args, known })
+  assert.deepEqual(delta.unchanged, ['canvas'])
+  assert.deepEqual(delta['prompt.geometry'], first['prompt.geometry'])
+  assert.deepEqual(delta.tags, first.tags)
+  assert(!('prompt.summary' in delta || 'prompt.boxes' in delta || 'settings.generation' in delta))
+  const full = await b.invoke('read', { ...args, responseMode: 'full', known })
+  const normal = await b.invoke('read', { ...args, responseMode: 'full', known: [] })
+  assert.deepEqual(full, { ...normal, capturedAt: full.capturedAt })
+})
+
+test('known: reject arbitrary strings, non-arrays and oversized lists before dispatch', async () => {
+  const b = board()
+  for (const known of ['canvas', { canvas: 'not-a-value' }, [null], [42], ['constructor'], ['canvas', 'typo'],
+    ['A'.repeat(24)], ['a'.repeat(23)], Array(21).fill('canvas')]) {
+    const bad = await b.invoke('read', { parts: ['canvas'], known })
+    assert.equal(bad.error.code, 'INVALID_ARGS')
+    assert.match(bad.error.message, /known/)
+  }
+  assert.deepEqual(b.calls, [])
+})
+
+test('known: hints are presentation-only and cannot request a stage, prompts or more settings', async () => {
+  const dispatched = []
+  const tools = registry(async (kind, clean) => {
+    dispatched.push({ kind, clean })
+    return { ok: true, parts: ['canvas'], canvas: { width: 1184 } }
+  })
+  const args = { parts: ['canvas'], known: ['stage', 'settings', 'prompt.summary'] }
+  const raw = await tools.read.execute(args)
+  assert.deepEqual(dispatched, [{ kind: 'read', clean: { parts: ['canvas'] } }])
+  assert.equal(raw.knownHint, undefined)
+  const compact = render(tools.read, args, raw)
+  assert.equal(compact.canvas.width, 1184)
+  assert.match(compact.knownHint, /tags/)
+  assert.equal(raw.knownHint, undefined)
+})
+
 test('write receipts keep validation and do not replay all boxes or long prompts', async () => {
   const b = board(), args = await prepare(b)
   const prompt = await b.invoke('edit_prompt', { instanceId: 'desk', edits: args.edits })
@@ -338,6 +396,40 @@ test('tool descriptions route mixed edits to the unambiguous workbench tool', ()
     assert(!edits.items.required.includes('oldText'))
     assert(edits.items.required.includes('expectedVersion'))
   }
+})
+
+test('read hints distinguish new layouts from inherited ones; prompt plus seed uses the merge tool', () => {
+  const { tools } = board(), { parts, known } = tools.read.parameters.properties
+  assert.match(parts.description, /整套重排.*不读旧框/)
+  assert.match(known.description, /首次.*\[\].*tags.*值.*分区名/)
+  for (const name of ['edit_prompt', 'update_settings', 'apply_patch']) {
+    assert.match(tools[name].description, /种子/)
+  }
+})
+
+test('one compact read + one atomic patch: fresh layout, whole prompt and fixed seed from random', async () => {
+  const b = withFrames(21)
+  b.state.canvasModels.sampling.seedMode = 'random'
+  b.state.revision = b.api.collabWorkspaceRevision(b.state)
+  const before = structuredClone(b.state)
+  const r = await b.invoke('read', { parts: ['canvas', 'prompt.outline', 'settings.generation'], known: [] })
+  for (const part of ['prompt.geometry', 'prompt.boxes', 'stage', 'prompt.summary']) assert(!(part in r))
+  const args = { instanceId: r.instanceId, expectedRevision: r.revision,
+    edits: [{ field: 'summary', expectedVersion: r['prompt.outline'].summary.version, operation: 'replace_all', newText: '蓝色花园' }],
+    boxesMode: 'replace_all', boxes: layout(15), settingsVersion: r['settings.generation'].version,
+    settings: [{ key: 'seedMode', value: 'fixed' }, { key: 'seed', value: '123456' }] }
+  const ack = await b.invoke('apply_patch', args)
+  assert.equal(ack.verified, true, JSON.stringify(ack))
+  assert.equal(ack.generated, false)
+  assert.deepEqual(ack.persistence, { draftSaved: true, persisted: true })
+  assert.equal(b.state.boxes.length, 15)
+  assert.equal(b.state.summary, '蓝色花园')
+  assert.equal(b.state.canvasModels.sampling.seedMode, 'fixed')
+  assert.equal(b.state.canvasModels.sampling.seed, 123456)
+  assert.deepEqual(b.calls, ['read', 'apply_patch'])
+  assert.equal(b.undo.length, 1)
+  b.api.undoLastAgentChange()
+  assert.deepEqual(structuredClone(b.state), before)
 })
 
 async function rewrite(b, field = 'summary', newText = '水彩花园') {
