@@ -12150,6 +12150,24 @@ window.__ModuleLoader__.load({
     }
 
     const MIRROR_ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4]
+    const MIRROR_ZOOM_CSS = [
+      '@keyframes dshMirrorZoomBackIn{from{opacity:0}to{opacity:1}}',
+      '@keyframes dshMirrorZoomBackOut{from{opacity:1}to{opacity:0}}',
+      '@keyframes dshMirrorZoomPanelIn{from{opacity:0;transform:translateY(16px) scale(.974)}to{opacity:1;transform:translateY(0) scale(1)}}',
+      '@keyframes dshMirrorZoomPanelOut{from{opacity:1;transform:translateY(0) scale(1)}to{opacity:0;transform:translateY(7px) scale(.986)}}',
+      '.dshMirrorZoomBtn{display:inline-flex;align-items:center;justify-content:center;gap:4px;min-height:30px;box-sizing:border-box;padding:4px 11px;border:1px solid rgba(238,220,186,.18);border-radius:8px;background:rgba(255,255,255,.055);color:#f2eadc;font:inherit;font-size:12px;line-height:1.2;white-space:nowrap;cursor:pointer;transition:background-color 140ms ease,border-color 140ms ease,color 140ms ease,transform 120ms ease,opacity 140ms ease}',
+      '.dshMirrorZoomBtn:hover:not(:disabled){background:rgba(255,255,255,.11);border-color:rgba(238,220,186,.38)}',
+      '.dshMirrorZoomBtn:active:not(:disabled){transform:translateY(1px) scale(.98)}',
+      '.dshMirrorZoomBtn:disabled{opacity:.34;cursor:default}',
+      '.dshMirrorZoomBtn:focus-visible{outline:2px solid #e3bd7b;outline-offset:2px}',
+      '.dshMirrorZoomBtn[data-on="true"]{background:rgba(212,167,92,.16);border-color:rgba(236,198,125,.62);color:#ffe0a0;box-shadow:inset 0 0 0 1px rgba(236,198,125,.10)}',
+      '.dshMirrorZoomGroup{display:inline-flex;align-items:center;gap:2px;padding:3px;border:1px solid rgba(238,220,186,.12);border-radius:10px;background:rgba(0,0,0,.18)}',
+      '.dshMirrorZoomGroup .dshMirrorZoomBtn{border-color:transparent;background:transparent}',
+      '.dshMirrorZoomGroup .dshMirrorZoomBtn:hover:not(:disabled){background:rgba(255,255,255,.09);border-color:rgba(238,220,186,.18)}',
+      '.dshMirrorZoomIcon{min-width:30px;padding:4px 9px;font-size:16px;line-height:1}',
+      '.dshMirrorZoomPct{min-width:46px;text-align:center;font-variant-numeric:tabular-nums;color:#f4ecdd;font-size:12px;font-weight:600;letter-spacing:.01em;white-space:nowrap}',
+      '@media (prefers-reduced-motion:reduce){.dshMirrorZoomBtn{transition:none}}',
+    ].join('')
 
     /**
      * Read-only lightbox for the mirrored workbench. It follows the mirror
@@ -12166,10 +12184,39 @@ window.__ModuleLoader__.load({
       }))
       const [overlayShown, setOverlayShown] = useState(Boolean(props.overlay))
       const [dragging, setDragging] = useState(false)
+      const [closing, setClosing] = useState(false)
+      const [reducedMotion] = useState(
+        () =>
+          typeof window !== 'undefined' &&
+          typeof window.matchMedia === 'function' &&
+          window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+      )
       const viewportRef = useRef(null)
       const dragRef = useRef(null)
+      const closingRef = useRef(false)
+      const closeTimer = useRef(null)
       const overlayUrl = props.overlay && props.overlay.url ? String(props.overlay.url) : ''
       const sourceUrl = String(props.sourceUrl || '')
+
+      const requestClose = () => {
+        if (closingRef.current) return
+        closingRef.current = true
+        if (reducedMotion) {
+          props.onClose()
+          return
+        }
+        setClosing(true)
+        closeTimer.current = setTimeout(() => {
+          if (props.onClose) props.onClose()
+        }, 170)
+      }
+
+      useEffect(
+        () => () => {
+          if (closeTimer.current) clearTimeout(closeTimer.current)
+        },
+        [],
+      )
 
       useEffect(() => {
         setOverlayShown(Boolean(overlayUrl))
@@ -12217,7 +12264,7 @@ window.__ModuleLoader__.load({
           if (event.isComposing) return
           if (event.key === 'Escape') {
             event.preventDefault()
-            props.onClose()
+            requestClose()
           } else if (event.key === '+' || event.key === '=') {
             setStep((current) => Math.min(MIRROR_ZOOM_STEPS.length - 1, current + 1))
           } else if (event.key === '-' || event.key === '_') {
@@ -12240,6 +12287,16 @@ window.__ModuleLoader__.load({
       const shownWidth = Math.max(1, Math.round(width * scale))
       const shownHeight = Math.max(1, Math.round(height * scale))
       const zoomPercent = Math.round(scale * 100)
+      const backdropAnimation = reducedMotion
+        ? 'none'
+        : closing
+          ? 'dshMirrorZoomBackOut 150ms ease-out both'
+          : 'dshMirrorZoomBackIn 190ms ease-out both'
+      const panelAnimation = reducedMotion
+        ? 'none'
+        : closing
+          ? 'dshMirrorZoomPanelOut 150ms ease-in both'
+          : 'dshMirrorZoomPanelIn 280ms cubic-bezier(.23,1,.32,1) both'
 
       const endDrag = (event) => {
         dragRef.current = null
@@ -12255,11 +12312,10 @@ window.__ModuleLoader__.load({
           'button',
           {
             type: 'button',
-            className: 'dshCanvasBtn',
+            className: 'dshMirrorZoomBtn dshMirrorZoomIcon',
             disabled,
             title,
             'aria-label': title,
-            style: { minWidth: 30, padding: '4px 9px', fontSize: 13, lineHeight: 1.15, opacity: disabled ? 0.4 : 1 },
             onClick: () => setStep((current) => Math.max(0, Math.min(MIRROR_ZOOM_STEPS.length - 1, current + delta))),
           },
           label,
@@ -12268,13 +12324,20 @@ window.__ModuleLoader__.load({
       return h(
         'div',
         {
-          style: Object.assign({}, OVERLAY, { zIndex: 1300 }),
+          style: Object.assign({}, OVERLAY, {
+            zIndex: 1300,
+            background: 'rgba(6, 7, 11, 0.78)',
+            backdropFilter: 'blur(3px)',
+            animation: backdropAnimation,
+            pointerEvents: closing ? 'none' : undefined,
+          }),
           'data-dsh-mirror-zoom': '',
           role: 'presentation',
           onClick: (event) => {
-            if (event.target === event.currentTarget) props.onClose()
+            if (event.target === event.currentTarget) requestClose()
           },
         },
+        h('style', null, MIRROR_ZOOM_CSS),
         h(
           'div',
           {
@@ -12287,12 +12350,15 @@ window.__ModuleLoader__.load({
               width: '97%',
               height: '95%',
               maxWidth: 1800,
-              borderRadius: 14,
-              border: '1px solid rgba(255, 255, 255, 0.16)',
-              background: '#111114',
+              borderRadius: 18,
+              border: '1px solid rgba(226, 196, 140, 0.24)',
+              background: '#111216',
               color: '#f4f1e8',
-              boxShadow: '0 24px 80px rgba(0, 0, 0, 0.55)',
+              boxShadow: '0 28px 110px rgba(0, 0, 0, 0.66), 0 0 0 1px rgba(0, 0, 0, 0.35)',
               overflow: 'hidden',
+              animation: panelAnimation,
+              transformOrigin: '50% 52%',
+              willChange: 'transform, opacity',
             },
             onClick: (event) => event.stopPropagation(),
           },
@@ -12304,55 +12370,114 @@ window.__ModuleLoader__.load({
                 display: 'flex',
                 alignItems: 'center',
                 flexWrap: 'wrap',
-                gap: 8,
-                padding: '10px 14px',
-                borderBottom: '1px solid rgba(255, 255, 255, 0.14)',
-                background: '#18181c',
+                columnGap: 12,
+                rowGap: 8,
+                padding: '12px 16px 11px',
+                borderBottom: '1px solid rgba(226, 196, 140, 0.16)',
+                background: 'linear-gradient(180deg, #1d1e24 0%, #17181d 100%)',
+                boxShadow: '0 1px 0 rgba(0, 0, 0, 0.35)',
                 fontSize: 12,
               },
             },
-            h('span', { style: { fontWeight: 650, whiteSpace: 'nowrap' } }, '镜像放大 · 只读'),
-            h('span', { style: { opacity: 0.6, whiteSpace: 'nowrap' } }, width + ' × ' + height),
-            h('span', {
-              style: { flex: '1 1 40px', minWidth: 0, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
-              title: props.file || '',
-            }, props.file || ''),
-            overlayUrl
-              ? h(
-                  'button',
-                  {
-                    type: 'button',
-                    className: 'dshCanvasBtn',
-                    'aria-pressed': overlayShown ? 'true' : 'false',
-                    title: '显示/隐藏与当前舞台匹配的评级叠层',
-                    style: {
-                      padding: '4px 9px',
-                      whiteSpace: 'nowrap',
-                      borderColor: overlayShown ? '#c9a25a' : 'rgba(255,255,255,.22)',
-                      color: overlayShown ? '#ffe3a3' : 'inherit',
-                    },
-                    onClick: () => setOverlayShown((shown) => !shown),
-                  },
-                  overlayShown ? '叠层：开' : '叠层：关',
-                )
-              : h('span', { style: { opacity: 0.5, whiteSpace: 'nowrap' } }, '无匹配叠层'),
-            zoomButton('−', -1, step === 0, '缩小'),
-            h('span', { style: { minWidth: 44, textAlign: 'center', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' } }, zoomPercent + '%'),
-            zoomButton('＋', 1, step === MIRROR_ZOOM_STEPS.length - 1, '放大'),
             h(
-              'button',
-              {
-                type: 'button',
-                className: 'dshCanvasBtn',
-                title: '适应窗口（快捷键 0）',
-                onClick: () => setStep(2),
-              },
-              '适应',
+              'div',
+              { style: { minWidth: 0, flex: '1 1 280px' } },
+              h(
+                'div',
+                { style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 } },
+                h('span', { style: { fontSize: 14, fontWeight: 650, letterSpacing: '.015em', whiteSpace: 'nowrap' } }, '镜像放大'),
+                h(
+                  'span',
+                  {
+                    style: {
+                      padding: '2px 7px',
+                      borderRadius: 999,
+                      border: '1px solid rgba(226, 189, 124, 0.34)',
+                      background: 'rgba(226, 189, 124, 0.11)',
+                      color: '#efd19a',
+                      fontSize: 10,
+                      fontWeight: 650,
+                      letterSpacing: '.08em',
+                      whiteSpace: 'nowrap',
+                    },
+                  },
+                  '只读',
+                ),
+              ),
+              h(
+                'div',
+                {
+                  title: props.file || '',
+                  style: {
+                    marginTop: 3,
+                    color: 'rgba(236, 226, 207, 0.58)',
+                    fontSize: 11,
+                    lineHeight: 1.35,
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                  },
+                },
+                width + ' × ' + height + (props.file ? ' · ' + props.file : ''),
+              ),
             ),
             h(
-              'button',
-              { type: 'button', className: 'dshCanvasBtn', title: '关闭（Esc）', onClick: props.onClose, autoFocus: true },
-              '关闭',
+              'div',
+              {
+                role: 'toolbar',
+                'aria-label': '镜像放大工具',
+                style: {
+                  flex: 'none',
+                  display: 'flex',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  justifyContent: 'flex-end',
+                  gap: 6,
+                  marginLeft: 'auto',
+                },
+              },
+              overlayUrl
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dshMirrorZoomBtn',
+                      'data-on': overlayShown ? 'true' : 'false',
+                      'aria-pressed': overlayShown ? 'true' : 'false',
+                      title: '显示/隐藏与当前舞台匹配的评级叠层',
+                      onClick: () => setOverlayShown((shown) => !shown),
+                    },
+                    overlayShown ? '叠层：开' : '叠层：关',
+                  )
+                : h('span', { style: { opacity: 0.55, whiteSpace: 'nowrap', padding: '0 6px' } }, '无匹配叠层'),
+              h(
+                'div',
+                { className: 'dshMirrorZoomGroup' },
+                zoomButton('−', -1, step === 0, '缩小'),
+                h('span', { className: 'dshMirrorZoomPct' }, zoomPercent + '%'),
+                zoomButton('＋', 1, step === MIRROR_ZOOM_STEPS.length - 1, '放大'),
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshMirrorZoomBtn',
+                  title: '适应窗口（快捷键 0）',
+                  onClick: () => setStep(2),
+                },
+                '适应',
+              ),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  className: 'dshMirrorZoomBtn',
+                  title: '关闭（Esc）',
+                  onClick: requestClose,
+                  autoFocus: true,
+                },
+                '关闭',
+              ),
             ),
           ),
           h(
@@ -12446,7 +12571,7 @@ window.__ModuleLoader__.load({
                 padding: '5px 14px 7px',
                 borderTop: '1px solid rgba(255, 255, 255, 0.09)',
                 color: 'rgba(255, 244, 228, 0.62)',
-                background: '#18181c',
+                background: '#15161a',
                 fontSize: 10,
                 lineHeight: 1.5,
               },
