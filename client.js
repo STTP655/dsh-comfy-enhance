@@ -2859,6 +2859,16 @@ window.__ModuleLoader__.load({
           referenceUrl: String(source.referenceUrl || ''),
           referenceOpacity:
             typeof source.referenceOpacity === 'number' ? source.referenceOpacity : 55,
+          referenceSource: String(source.referenceSource || 'none'),
+          referenceJobId: String(source.referenceJobId || ''),
+          referenceGeneratedAt: source.referenceGeneratedAt || null,
+          referenceHash: source.referenceHash && typeof source.referenceHash === 'object'
+            ? {
+                url: String(source.referenceHash.url || ''),
+                digest: String(source.referenceHash.digest || ''),
+              }
+            : { url: '', digest: '' },
+          stageOverlay: source.stageOverlay || null,
           revision: String(source.revision || ''),
           updatedAt: Date.now(),
         }
@@ -2881,6 +2891,118 @@ window.__ModuleLoader__.load({
         },
       }
     })()
+
+    function stageOverlayHashMatches(expected, actual) {
+      const left = String(expected || '').trim().toLowerCase().replace(/^sha256:/, '')
+      const right = String(actual || '').trim().toLowerCase().replace(/^sha256:/, '')
+      if (!left || !right) return false
+      return left.length === right.length
+        ? left === right
+        : (left.length < right.length ? right.startsWith(left) : left.startsWith(right))
+    }
+
+    function stageReferenceHashFor(referenceHash, referenceUrl) {
+      if (!referenceHash || typeof referenceHash !== 'object') return ''
+      return referenceHash.url === referenceUrl ? String(referenceHash.digest || '') : ''
+    }
+
+    function stageOverlayIsBound(overlay, context) {
+      if (!overlay || typeof overlay !== 'object') return false
+      const size = (context && context.size) || {}
+      const referenceUrl = String((context && context.referenceUrl) || '')
+      if (!referenceUrl || !size.width || !size.height) return false
+      if (Number(overlay.width) !== Number(size.width) || Number(overlay.height) !== Number(size.height)) return false
+      if (typeof overlay.url !== 'string' || !overlay.url.startsWith('/plugin/comfy-canvas/stage-overlay/image?')) return false
+      const targetReference = String(overlay.targetReference || '')
+      const targetPromptId = String(overlay.targetPromptId || '')
+      const targetHash = String(overlay.targetHash || '')
+      if (!targetReference && !targetPromptId && !targetHash) return false
+      if (targetReference && targetReference !== referenceUrl) return false
+      if (targetPromptId && targetPromptId !== String((context && context.referenceJobId) || '')) return false
+      if (targetHash && !stageOverlayHashMatches(targetHash, context && context.referenceHash)) return false
+      return true
+    }
+
+    const stageOverlayStore = (() => {
+      let snapshot = null
+      let signature = ''
+      let inflight = null
+      let requestSerial = 0
+      const listeners = new Set()
+      function publish(value) {
+        const next = value && typeof value === 'object' ? value : null
+        const nextSignature = next ? JSON.stringify(next) : ''
+        if (nextSignature === signature) return
+        signature = nextSignature
+        snapshot = next
+        for (const listener of [...listeners]) {
+          try { listener(next) } catch { /* one stale view must not stop other previews */ }
+        }
+      }
+      function refresh(force) {
+        if (inflight && !force) return inflight
+        const serial = ++requestSerial
+        const request = (async () => {
+          try {
+            const res = await fetch('/plugin/comfy-canvas/stage-overlay', { cache: 'no-store' })
+            if (!res.ok) return
+            const data = await res.json().catch(() => null)
+            if (serial === requestSerial && data && data.ok) publish(data.overlay || null)
+          } catch {
+            // Keep the last successfully fetched overlay through a transient error.
+          } finally {
+            if (inflight === request) inflight = null
+          }
+        })()
+        inflight = request
+        return request
+      }
+      return {
+        get: () => snapshot,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        refresh,
+      }
+    })()
+
+    function useStageOverlay() {
+      const [overlay, setOverlay] = useState(() => stageOverlayStore.get())
+      useEffect(() => {
+        const unsubscribe = stageOverlayStore.subscribe(setOverlay)
+        stageOverlayStore.refresh()
+        const timer = setInterval(() => stageOverlayStore.refresh(), 1000)
+        return () => {
+          clearInterval(timer)
+          unsubscribe()
+        }
+      }, [])
+      return overlay
+    }
+
+    async function stageReferenceSha256(url) {
+      if (!url || typeof crypto === 'undefined' || !crypto.subtle) return ''
+      try {
+        const res = await fetch(url, { cache: 'no-store', credentials: 'same-origin' })
+        if (!res.ok) return ''
+        const digest = await crypto.subtle.digest('SHA-256', await res.arrayBuffer())
+        return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, '0')).join('')
+      } catch {
+        return ''
+      }
+    }
+
+    async function clearStageOverlay() {
+      try {
+        const res = await fetch('/plugin/comfy-canvas/stage-overlay', { method: 'DELETE', cache: 'no-store' })
+        if (!res.ok) return false
+        await stageOverlayStore.refresh(true)
+        return true
+      } catch {
+        return false
+      }
+    }
 
     const POLISH_MODE_LABELS = {
       single: '选中框',
@@ -10314,6 +10436,27 @@ window.__ModuleLoader__.load({
               },
             })
           : null,
+        // Preview-only agent overlay: same box and contain fit as the base
+        // image, above the base but below the frame boxes/UI. Nothing from the
+        // overlay is ever persisted, composited into the base or exported.
+        props.preview && props.overlay
+          ? h('img', {
+              key: 'stage-overlay:' + props.overlay.url,
+              src: props.overlay.url,
+              alt: '',
+              draggable: false,
+              style: {
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'contain',
+                pointerEvents: 'none',
+                userSelect: 'none',
+                zIndex: 1,
+              },
+            })
+          : null,
         ...(snapLines || []).map((line, index) =>
           h('div', {
             key: 'snap-line-' + index,
@@ -12419,6 +12562,8 @@ window.__ModuleLoader__.load({
       canvasModelsRef.current = canvasModels
       const [modelPanel, setModelPanel] = useState(false)
       const [preview, setPreview] = useState(false)
+      const stageOverlay = useStageOverlay()
+      const [referenceHash, setReferenceHash] = useState({ url: '', digest: '' })
       const [trackedJob, setTrackedJob] = useState(() => jobStore.get())
       const [quickMissing, setQuickMissing] = useState(null)
       const [editorTab, setEditorTab] = useState('summary')
@@ -12554,6 +12699,16 @@ window.__ModuleLoader__.load({
           }
         }
       }, [referenceKind, referenceUrl])
+
+      useEffect(() => {
+        let alive = true
+        setReferenceHash({ url: referenceUrl, digest: '' })
+        if (!referenceUrl) return undefined
+        stageReferenceSha256(referenceUrl).then((hash) => {
+          if (alive) setReferenceHash({ url: referenceUrl, digest: hash })
+        })
+        return () => { alive = false }
+      }, [referenceUrl, referenceKind])
 
       const pickReferenceFile = (event) => {
         const file = event.target.files && event.target.files[0]
@@ -13152,6 +13307,16 @@ window.__ModuleLoader__.load({
         const workflowChoices = (files || []).map((item) => ({ value: item.name, label: item.name }))
         if (readOnly && file && !workflowChoices.some((item) => item.value === file)) workflowChoices.unshift({ value: file, label: file })
         const ratioChoices = ratioOptions.length ? ratioOptions : (readOnly && mirrorView && mirrorView.ratio ? [mirrorView.ratio] : [])
+        const stageReferenceJobId = mirrorView ? String(mirrorView.referenceJobId || '') : ''
+        const stageReferenceHash = mirrorView
+          ? stageReferenceHashFor(mirrorView.referenceHash, referenceUrl)
+          : stageReferenceHashFor(referenceHash, ownData.referenceUrl)
+        const stageOverlayBound = Boolean(stageOverlay && stageOverlayIsBound(stageOverlay, {
+          size,
+          referenceUrl,
+          referenceJobId: stageReferenceJobId,
+          referenceHash: stageReferenceHash,
+        }))
       let body
       const specsBar = readOnly || (!error && Array.isArray(files) && files.length > 0 && hasNode)
         ?           h(
@@ -13323,6 +13488,7 @@ window.__ModuleLoader__.load({
                   onEditCommit: commitEdit,
                   onEditCancel: cancelEdit,
                   preview,
+                  overlay: stageOverlayBound ? stageOverlay : null,
                   readOnly,
                   rotatable: !readOnly,
                 }),
@@ -13398,6 +13564,20 @@ window.__ModuleLoader__.load({
                   )
                 : h('span', null, '0 个框'),
               h('span', { style: { flex: 1 } }),
+              stageOverlay
+                ? h(
+                    'button',
+                    {
+                      type: 'button',
+                      className: 'dshCanvasBtn',
+                      title: stageOverlayBound
+                        ? '叠层与当前舞台匹配，仅预览时显示；点击清除（不改动底图）'
+                        : '叠层与当前舞台不匹配，已自动隐藏；点击清除（不改动底图）',
+                      onClick: () => { void clearStageOverlay() },
+                    },
+                    stageOverlayBound ? '清除叠层' : '清除叠层（不匹配已隐藏）',
+                  )
+                : null,
               h(
                 'button',
                 {
@@ -22712,6 +22892,7 @@ window.__ModuleLoader__.load({
       const [importBusy, setImportBusy] = useState(false)
       const [error, setError] = useState('')
       const [preview, setPreview] = useState(false)
+      const stageOverlay = useStageOverlay()
       const [modelPanel, setModelPanel] = useState(false)
       const [albumOpen, setAlbumOpen] = useState(false)
       const [albumNonce, setAlbumNonce] = useState(0)
@@ -22744,6 +22925,16 @@ window.__ModuleLoader__.load({
       const [referenceSource, setReferenceSource] = useState('none')
       const [referenceJobId, setReferenceJobId] = useState('')
       const [referenceGeneratedAt, setReferenceGeneratedAt] = useState(null)
+      const [referenceHash, setReferenceHash] = useState({ url: '', digest: '' })
+      useEffect(() => {
+        let alive = true
+        setReferenceHash({ url: referenceUrl, digest: '' })
+        if (!referenceUrl) return undefined
+        stageReferenceSha256(referenceUrl).then((hash) => {
+          if (alive) setReferenceHash({ url: referenceUrl, digest: hash })
+        })
+        return () => { alive = false }
+      }, [referenceUrl, referenceJobId])
       const [referenceOptions, setReferenceOptions] = useState([])
       const [referenceOpacity, setReferenceOpacity] = useState(55)
       const [negative, setNegative] = useState('')
@@ -23703,6 +23894,8 @@ window.__ModuleLoader__.load({
         referenceSource,
         referenceJobId,
         referenceGeneratedAt,
+        referenceHash,
+        stageOverlay,
         canvasModels,
         mossPromptPresets,
         mossPresetActiveId,
@@ -25248,6 +25441,14 @@ window.__ModuleLoader__.load({
         return h('div', { style: EMPTY }, '独立画板工作台已在插件设置中关闭')
       }
 
+      const stageReferenceHash = stageReferenceHashFor(referenceHash, referenceUrl)
+      const stageOverlayBound = Boolean(stageOverlay && stageOverlayIsBound(stageOverlay, {
+        size,
+        referenceUrl,
+        referenceJobId,
+        referenceHash: stageReferenceHash,
+      }))
+
       const stageContent = error
         ? h(
             'div',
@@ -25303,6 +25504,7 @@ window.__ModuleLoader__.load({
                 onEditCommit: commitEdit,
                 onEditCancel: cancelEdit,
                 preview,
+                overlay: stageOverlayBound ? stageOverlay : null,
                 fill: true,
                 guides,
                 rotatable: true,
@@ -27152,6 +27354,28 @@ window.__ModuleLoader__.load({
                 h(Icon, { name: 'images', size: 13 }),
                 h('span', null, '相册'),
               ),
+              stageOverlay
+                ? h(
+                    'button',
+                    {
+                      className: 'dshCanvasBtn',
+                      style: {
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 5,
+                        width: '100%',
+                        height: 28,
+                        boxSizing: 'border-box',
+                      },
+                      title: stageOverlayBound
+                        ? '叠层与当前舞台匹配，仅预览时显示；点击清除（不改动底图）'
+                        : '叠层与当前舞台不匹配，已自动隐藏；点击清除（不改动底图）',
+                      onClick: () => { void clearStageOverlay() },
+                    },
+                    stageOverlayBound ? '叠层已匹配 · 清除' : '叠层不匹配 · 清除',
+                  )
+                : null,
               h(
                 'button',
                 {

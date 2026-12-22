@@ -15,6 +15,7 @@
     "index.js",
     "canvas-host.js",
     "moss-collab.js",
+    "stage-overlay.js",
     "client.js",
     "cordis.patch.yml",
     "locale/*.json",

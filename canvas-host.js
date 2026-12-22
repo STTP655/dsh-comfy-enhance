@@ -16,12 +16,14 @@ import tls from 'node:tls'
 import { fileURLToPath } from 'node:url'
 import { homedir } from 'node:os'
 import { createMossCollabBridge, registerMossAgentTools } from './moss-collab.js'
+import { createStageOverlayStore, STAGE_OVERLAY_MAX_BYTES } from './stage-overlay.js'
 
 const DEFAULT_URL = 'http://127.0.0.1:8188'
 const TIMEOUT_MS = 4000
 const MAX_REMOTE_IMAGE_BYTES = 64 * 1024 * 1024
 const PREFIX = '/plugin/comfy-canvas'
 const MAX_BODY = 16 * 1024 * 1024
+const MAX_STAGE_OVERLAY_BODY = Math.ceil(STAGE_OVERLAY_MAX_BYTES / 3) * 4 + 1024 * 1024
 /** Bundled, empty-board MOSS workflow installed on first use. */
 const TEMPLATE_NAME = 'moss-bbox-canvas.json'
 const TEMPLATE_URL = new URL('./templates/moss-bbox-canvas.json', import.meta.url)
@@ -111,12 +113,12 @@ function safeName(name) {
   return name
 }
 
-async function readBody(req) {
+async function readBody(req, maxBytes = MAX_BODY) {
   const chunks = []
   let size = 0
   for await (const chunk of req) {
     size += chunk.length
-    if (size > MAX_BODY) throw new Error('request body too large')
+    if (size > maxBytes) throw new Error('request body too large')
     chunks.push(chunk)
   }
   return Buffer.concat(chunks).toString('utf8')
@@ -2185,6 +2187,7 @@ export function apply(ctx, config = {}) {
   const envUrl = typeof process !== 'undefined' && process.env ? process.env.DSH_COMFY_URL : ''
   const baseUrl = String(configured || envUrl || DEFAULT_URL).replace(/\/+$/, '')
   const mossAgentBridge = createMossCollabBridge()
+  const stageOverlayStore = createStageOverlayStore()
 
   let cachedDir = null
 
@@ -2709,6 +2712,56 @@ export function apply(ctx, config = {}) {
       } catch (error) {
         return send(502, { ok: false, error: String((error && error.message) || error) })
       }
+    }
+
+    // Optional preview-only stage overlay, supplied by a local agent. It is
+    // memory-only and never touches the base image, draft or generated outputs.
+    if (pathname === `${PREFIX}/stage-overlay`) {
+      if (req.method === 'GET' || req.method === 'HEAD') {
+        return send(200, { ok: true, overlay: stageOverlayStore.current() })
+      }
+      if (req.method === 'DELETE') {
+        return send(200, { ok: true, ...stageOverlayStore.clear() })
+      }
+      if (req.method !== 'POST' && req.method !== 'PUT') {
+        return send(405, { ok: false, error: 'method not allowed' })
+      }
+      try {
+        const body = JSON.parse((await readBody(req, MAX_STAGE_OVERLAY_BODY)) || '{}')
+        return send(200, { ok: true, overlay: stageOverlayStore.put(body) })
+      } catch (error) {
+        return send(400, {
+          ok: false,
+          code: (error && error.code) || 'INVALID_STAGE_OVERLAY',
+          error: String((error && error.message) || error),
+        })
+      }
+    }
+
+    if (pathname === `${PREFIX}/stage-overlay/image`) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') {
+        return send(405, { ok: false, error: 'method not allowed' })
+      }
+      let requested = ''
+      try {
+        requested = new URL(req.url || '/', 'http://localhost').searchParams.get('v') || ''
+      } catch {
+        requested = ''
+      }
+      const image = stageOverlayStore.image(requested)
+      if (!image) {
+        res.writeHead(404, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+        res.end(JSON.stringify({ ok: false, error: 'stage overlay not found' }))
+        return
+      }
+      res.writeHead(200, {
+        'content-type': 'image/png',
+        'content-length': String(image.bytes.length),
+        'cache-control': 'private, max-age=31536000, immutable',
+        etag: '"' + image.etag + '"',
+      })
+      res.end(req.method === 'HEAD' ? undefined : image.bytes)
+      return
     }
 
     // MOSS workbench collaboration: the browser polls for read/edit commands
