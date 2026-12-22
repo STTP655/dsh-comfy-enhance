@@ -12149,6 +12149,314 @@ window.__ModuleLoader__.load({
       return h(ZoomBoundary, null, h(ZoomOverlay, state))
     }
 
+    const MIRROR_ZOOM_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3, 4]
+
+    /**
+     * Read-only lightbox for the mirrored workbench. It follows the mirror
+     * snapshot and never publishes callbacks into the working draft. The stage
+     * overlay is drawn above the untouched reference when its binding matches.
+     */
+    function MirrorZoomOverlay(props) {
+      const width = Number(props.width) || 0
+      const height = Number(props.height) || 0
+      const [step, setStep] = useState(2)
+      const [view, setView] = useState(() => ({
+        width: Math.max(1, (typeof window === 'undefined' ? 1200 : window.innerWidth) - 48),
+        height: Math.max(1, (typeof window === 'undefined' ? 1000 : window.innerHeight) - 48),
+      }))
+      const [overlayShown, setOverlayShown] = useState(Boolean(props.overlay))
+      const [dragging, setDragging] = useState(false)
+      const viewportRef = useRef(null)
+      const dragRef = useRef(null)
+      const overlayUrl = props.overlay && props.overlay.url ? String(props.overlay.url) : ''
+      const sourceUrl = String(props.sourceUrl || '')
+
+      useEffect(() => {
+        setOverlayShown(Boolean(overlayUrl))
+      }, [overlayUrl])
+
+      useEffect(() => {
+        const node = viewportRef.current
+        if (!node) return undefined
+        const measure = () => {
+          const rect = node.getBoundingClientRect()
+          setView({
+            width: Math.max(1, rect.width - 48),
+            height: Math.max(1, rect.height - 48),
+          })
+        }
+        measure()
+        if (typeof ResizeObserver === 'undefined') {
+          window.addEventListener('resize', measure)
+          return () => window.removeEventListener('resize', measure)
+        }
+        const observer = new ResizeObserver(measure)
+        observer.observe(node)
+        return () => observer.disconnect()
+      }, [])
+
+      useEffect(() => {
+        const node = viewportRef.current
+        if (!node) return undefined
+        const onWheel = (event) => {
+          if (!event.deltaY) return
+          event.preventDefault()
+          setStep((current) => Math.max(0, Math.min(
+            MIRROR_ZOOM_STEPS.length - 1,
+            current + (event.deltaY < 0 ? 1 : -1),
+          )))
+        }
+        node.addEventListener('wheel', onWheel, { passive: false })
+        return () => node.removeEventListener('wheel', onWheel)
+      }, [])
+
+      useEffect(() => {
+        const previous = document.body.style.overflow
+        document.body.style.overflow = 'hidden'
+        const onKey = (event) => {
+          if (event.isComposing) return
+          if (event.key === 'Escape') {
+            event.preventDefault()
+            props.onClose()
+          } else if (event.key === '+' || event.key === '=') {
+            setStep((current) => Math.min(MIRROR_ZOOM_STEPS.length - 1, current + 1))
+          } else if (event.key === '-' || event.key === '_') {
+            setStep((current) => Math.max(0, current - 1))
+          } else if (event.key === '0') {
+            setStep(2)
+          }
+        }
+        document.addEventListener('keydown', onKey)
+        return () => {
+          document.body.style.overflow = previous
+          document.removeEventListener('keydown', onKey)
+        }
+      }, [])
+
+      const fitScale = width > 0 && height > 0
+        ? Math.max(0.02, Math.min(view.width / width, view.height / height, 1))
+        : 1
+      const scale = fitScale * MIRROR_ZOOM_STEPS[step]
+      const shownWidth = Math.max(1, Math.round(width * scale))
+      const shownHeight = Math.max(1, Math.round(height * scale))
+      const zoomPercent = Math.round(scale * 100)
+
+      const endDrag = (event) => {
+        dragRef.current = null
+        setDragging(false)
+        const node = viewportRef.current
+        if (node && node.hasPointerCapture && node.hasPointerCapture(event.pointerId)) {
+          node.releasePointerCapture(event.pointerId)
+        }
+      }
+
+      const zoomButton = (label, delta, disabled, title) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            className: 'dshCanvasBtn',
+            disabled,
+            title,
+            'aria-label': title,
+            style: { minWidth: 30, padding: '4px 9px', fontSize: 13, lineHeight: 1.15, opacity: disabled ? 0.4 : 1 },
+            onClick: () => setStep((current) => Math.max(0, Math.min(MIRROR_ZOOM_STEPS.length - 1, current + delta))),
+          },
+          label,
+        )
+
+      return h(
+        'div',
+        {
+          style: Object.assign({}, OVERLAY, { zIndex: 1300 }),
+          'data-dsh-mirror-zoom': '',
+          role: 'presentation',
+          onClick: (event) => {
+            if (event.target === event.currentTarget) props.onClose()
+          },
+        },
+        h(
+          'div',
+          {
+            role: 'dialog',
+            'aria-modal': 'true',
+            'aria-label': '镜像放大查看',
+            style: {
+              display: 'flex',
+              flexDirection: 'column',
+              width: '97%',
+              height: '95%',
+              maxWidth: 1800,
+              borderRadius: 14,
+              border: '1px solid rgba(255, 255, 255, 0.16)',
+              background: '#111114',
+              color: '#f4f1e8',
+              boxShadow: '0 24px 80px rgba(0, 0, 0, 0.55)',
+              overflow: 'hidden',
+            },
+            onClick: (event) => event.stopPropagation(),
+          },
+          h(
+            'div',
+            {
+              style: {
+                flex: 'none',
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: '10px 14px',
+                borderBottom: '1px solid rgba(255, 255, 255, 0.14)',
+                background: '#18181c',
+                fontSize: 12,
+              },
+            },
+            h('span', { style: { fontWeight: 650, whiteSpace: 'nowrap' } }, '镜像放大 · 只读'),
+            h('span', { style: { opacity: 0.6, whiteSpace: 'nowrap' } }, width + ' × ' + height),
+            h('span', {
+              style: { flex: '1 1 40px', minWidth: 0, opacity: 0.55, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              title: props.file || '',
+            }, props.file || ''),
+            overlayUrl
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'dshCanvasBtn',
+                    'aria-pressed': overlayShown ? 'true' : 'false',
+                    title: '显示/隐藏与当前舞台匹配的评级叠层',
+                    style: {
+                      padding: '4px 9px',
+                      whiteSpace: 'nowrap',
+                      borderColor: overlayShown ? '#c9a25a' : 'rgba(255,255,255,.22)',
+                      color: overlayShown ? '#ffe3a3' : 'inherit',
+                    },
+                    onClick: () => setOverlayShown((shown) => !shown),
+                  },
+                  overlayShown ? '叠层：开' : '叠层：关',
+                )
+              : h('span', { style: { opacity: 0.5, whiteSpace: 'nowrap' } }, '无匹配叠层'),
+            zoomButton('−', -1, step === 0, '缩小'),
+            h('span', { style: { minWidth: 44, textAlign: 'center', fontVariantNumeric: 'tabular-nums', whiteSpace: 'nowrap' } }, zoomPercent + '%'),
+            zoomButton('＋', 1, step === MIRROR_ZOOM_STEPS.length - 1, '放大'),
+            h(
+              'button',
+              {
+                type: 'button',
+                className: 'dshCanvasBtn',
+                title: '适应窗口（快捷键 0）',
+                onClick: () => setStep(2),
+              },
+              '适应',
+            ),
+            h(
+              'button',
+              { type: 'button', className: 'dshCanvasBtn', title: '关闭（Esc）', onClick: props.onClose, autoFocus: true },
+              '关闭',
+            ),
+          ),
+          h(
+            'div',
+            {
+              ref: viewportRef,
+              style: {
+                flex: 1,
+                minHeight: 0,
+                overflow: 'auto',
+                background: '#09090c',
+                cursor: dragging ? 'grabbing' : 'grab',
+                userSelect: 'none',
+                overscrollBehavior: 'contain',
+                touchAction: 'none',
+              },
+              onPointerDown: (event) => {
+                if (event.button !== 0 || !viewportRef.current) return
+                const node = viewportRef.current
+                dragRef.current = { x: event.clientX, y: event.clientY, left: node.scrollLeft, top: node.scrollTop }
+                setDragging(true)
+                if (node.setPointerCapture) node.setPointerCapture(event.pointerId)
+              },
+              onPointerMove: (event) => {
+                const drag = dragRef.current
+                const node = viewportRef.current
+                if (!drag || !node) return
+                node.scrollLeft = drag.left - (event.clientX - drag.x)
+                node.scrollTop = drag.top - (event.clientY - drag.y)
+              },
+              onPointerUp: endDrag,
+              onPointerCancel: endDrag,
+            },
+            h(
+              'div',
+              {
+                style: {
+                  boxSizing: 'border-box',
+                  width: shownWidth + 48,
+                  height: shownHeight + 48,
+                  minWidth: '100%',
+                  minHeight: '100%',
+                  padding: 24,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                },
+              },
+              h(
+                'div',
+                {
+                  style: {
+                    position: 'relative',
+                    flex: 'none',
+                    width: shownWidth,
+                    height: shownHeight,
+                    lineHeight: 0,
+                    boxShadow: '0 10px 34px rgba(0, 0, 0, 0.55)',
+                  },
+                },
+                h('img', {
+                  src: sourceUrl,
+                  alt: '镜像舞台参考图',
+                  draggable: false,
+                  style: { display: 'block', width: '100%', height: '100%', objectFit: 'contain' },
+                }),
+                overlayShown && overlayUrl
+                  ? h('img', {
+                      src: overlayUrl,
+                      alt: '舞台评级叠层',
+                      draggable: false,
+                      style: {
+                        position: 'absolute',
+                        inset: 0,
+                        display: 'block',
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'contain',
+                        pointerEvents: 'none',
+                      },
+                    })
+                  : null,
+              ),
+            ),
+          ),
+          h(
+            'div',
+            {
+              style: {
+                flex: 'none',
+                padding: '5px 14px 7px',
+                borderTop: '1px solid rgba(255, 255, 255, 0.09)',
+                color: 'rgba(255, 244, 228, 0.62)',
+                background: '#18181c',
+                fontSize: 10,
+                lineHeight: 1.5,
+              },
+            },
+            '滚轮缩放 · 拖动平移 · ＋ / − 缩放 · 0 适应窗口 · Esc 关闭 · 只读，不改画板',
+          ),
+        ),
+      )
+    }
+
     function Inspector(props) {
       const box = props.box
       const meta = box.metadata || {}
@@ -12562,6 +12870,7 @@ window.__ModuleLoader__.load({
       canvasModelsRef.current = canvasModels
       const [modelPanel, setModelPanel] = useState(false)
       const [preview, setPreview] = useState(false)
+      const [mirrorZoomOpen, setMirrorZoomOpen] = useState(false)
       const stageOverlay = useStageOverlay()
       const [referenceHash, setReferenceHash] = useState({ url: '', digest: '' })
       const [trackedJob, setTrackedJob] = useState(() => jobStore.get())
@@ -12585,6 +12894,9 @@ window.__ModuleLoader__.load({
       const referenceMeta = referenceUrl && albumMetaByUrl[referenceUrl] ? albumMetaByUrl[referenceUrl] : null
 
       useEffect(() => jobStore.subscribe(() => setTrackedJob(jobStore.get())), [])
+      useEffect(() => {
+        if (!mirrorOn || !mirrorSnapshot) setMirrorZoomOpen(false)
+      }, [mirrorOn, mirrorSnapshot])
       useEffect(() => {
         if (!status) return undefined
         setToastVisible(true)
@@ -13262,6 +13574,7 @@ window.__ModuleLoader__.load({
       // The overlay owns its open flag in the store: unmounting this tab (an agent
       // turn, a tab switch) must not slam the working view shut.
       const toggleMirror = () => {
+        setMirrorZoomOpen(false)
         if (mirrorOn) { setMirrorPref(false); return }
         if (!hasNode || !mirrorSnapshot) return
         zoomStore.setOpen(false)
@@ -13596,10 +13909,15 @@ window.__ModuleLoader__.load({
                 {
                   type: 'button',
                   className: 'dshCanvasBtn',
-                  title: '在放大视图里编辑画框',
-                  disabled: readOnly,
+                  title: readOnly
+                    ? referenceUrl ? '镜像只读放大查看（含匹配的舞台叠层）' : '镜像放大查看需要当前参考图'
+                    : '在放大视图里编辑画框',
+                  disabled: readOnly && !referenceUrl,
                   style: { display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 4, whiteSpace: 'nowrap' },
-                  onClick: () => publishZoom(true),
+                  onClick: () => {
+                    if (readOnly) setMirrorZoomOpen(true)
+                    else publishZoom(true)
+                  },
                 },
                 h(Icon, { name: 'maximize', size: 12 }),
                 h('span', null, '放大'),
@@ -13908,6 +14226,19 @@ window.__ModuleLoader__.load({
           className: canvasNight ? 'dshComfySurface-dark' : 'dshComfySurface-light',
         },
         h(Styles),
+        readOnly && mirrorZoomOpen && referenceUrl && size.width > 0 && size.height > 0 && createPortal && typeof document !== 'undefined'
+          ? createPortal(
+              h(MirrorZoomOverlay, {
+                width: size.width,
+                height: size.height,
+                sourceUrl: referenceUrl,
+                overlay: stageOverlayBound ? stageOverlay : null,
+                file,
+                onClose: () => setMirrorZoomOpen(false),
+              }),
+              document.body,
+            )
+          : null,
         h('style', null, CANVAS_SEG_CSS + CANVAS_WIDE_CSS),
         h(
           'div',
