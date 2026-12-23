@@ -40,6 +40,14 @@ git clone https://github.com/STTP655/dsh-comfy-enhance.git
 
 权限会保存，对能调用 MOSS 工具的会话统一生效，并非只授权当前对话。不再需要协作时，请切回「关闭」。
 
+## 叠层预览（stage overlay）
+
+Agent 可以把一张仅含顶部文字/装饰的透明 RGBA PNG 作为**只读预览叠层**发到当前工作台，不会改动原图、草稿或生成结果。叠层只存在内存里，DSH 重启即清空，界面上可随时点“清除叠层”。
+
+- 旧行为（默认）：`sticky` 省略或为 `false` 时，按 `targetReference` / `targetPromptId` / `targetHash` 精确匹配当前舞台，绑定变化后不显示。
+- **粘性叠层**：POST `/plugin/comfy-canvas/stage-overlay` 时带 `"sticky": true`（以及 `pngBase64`、`width`、`height`）。只要画幅宽高仍一致，换图、换 `promptId` 或图片 hash 后它继续预览显示；画幅不一致才暂不显示，避免错位。绑定字段可同时保留作来源记录，但不再限制粘性显示。
+- 游戏卡的 `card_session promote` 默认发送粘性叠层；是否需要换层由 Agent 看通告后决定。插件保持通用，不读取卡面业务字段。
+
 ## 常见问题
 
 - **状态卡片显示离线**：先确认 DSH Host 能访问配置的 ComfyUI 地址，再检查服务端口。

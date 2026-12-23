@@ -65,6 +65,7 @@ test('put validates metadata/binding, hashes the PNG and replaces atomically', (
   assert.throws(() => put(store, { targetReference: '', targetPromptId: '', targetHash: '' }), {
     code: 'INVALID_STAGE_OVERLAY_BINDING',
   })
+  assert.throws(() => put(store, { sticky: 'yes' }), { code: 'INVALID_STAGE_OVERLAY' })
   assert.throws(() => put(store, { pngBase64: '%%%%' }), { code: 'INVALID_STAGE_OVERLAY' })
   assert.equal(store.current().version, 1, 'invalid updates leave the previous overlay intact')
 
@@ -78,6 +79,15 @@ test('put validates metadata/binding, hashes the PNG and replaces atomically', (
   assert.equal(second.targetPromptId, 'prompt-abc')
   assert.equal(second.targetHash, 'ab'.repeat(32))
   assert.equal(second.targetReference, '')
+
+  const sticky = put(store, {
+    targetReference: '',
+    targetPromptId: '',
+    targetHash: '',
+    sticky: true,
+  })
+  assert.equal(sticky.sticky, true)
+  assert.equal(sticky.version, 3)
 })
 
 test('clear is idempotent and the image disappears immediately', () => {
@@ -89,7 +99,7 @@ test('clear is idempotent and the image disappears immediately', () => {
   assert.deepEqual(store.clear(), { cleared: false, version: 2 })
 })
 
-test('client binding accepts only the same size, reference, promptId and hash', () => {
+test('client binding accepts exact legacy matches and same-size sticky overlays', () => {
   const source = readFileSync(new URL('../client.js', import.meta.url), 'utf8').replaceAll('\r\n', '\n')
   const start = source.indexOf('    function stageOverlayHashMatches(')
   const end = source.indexOf('    const stageOverlayStore = (() => {', start)
@@ -119,6 +129,20 @@ test('client binding accepts only the same size, reference, promptId and hash', 
   assert.equal(api.stageOverlayIsBound({ ...base, targetPromptId: '', targetHash: '' }, context), true)
   assert.equal(api.stageOverlayIsBound({ ...base, targetReference: 'x', targetPromptId: '', targetHash: '' }, context), false)
   assert.equal(api.stageOverlayIsBound({ ...base, url: 'https://example.invalid/overlay.png' }, context), false)
+  const sticky = { ...base, sticky: true }
+  assert.equal(api.stageOverlayIsBound(sticky, context), true)
+  assert.equal(api.stageOverlayIsBound(sticky, { ...context, referenceUrl: 'other.png' }), true,
+    'a sticky overlay survives a reference change')
+  assert.equal(api.stageOverlayIsBound(sticky, { ...context, referenceJobId: 'prompt-2' }), true,
+    'a sticky overlay survives a new promptId')
+  assert.equal(api.stageOverlayIsBound(sticky, { ...context, referenceHash: 'b'.repeat(64) }), true,
+    'a sticky overlay survives a new image hash')
+  assert.equal(api.stageOverlayIsBound({ ...sticky, width: 512 }, context), false,
+    'a sticky overlay still hides when its pixel geometry no longer matches')
+  assert.equal(api.stageOverlayIsBound({ ...sticky, url: 'https://example.invalid/overlay.png' }, context), false)
+  assert.equal(api.stageOverlayIsBound({
+    ...sticky, targetReference: '', targetPromptId: '', targetHash: '',
+  }, context), true)
   assert.equal(api.stageReferenceHashFor({ url: context.referenceUrl, digest: 'a'.repeat(64) }, context.referenceUrl), 'a'.repeat(64))
   assert.equal(api.stageReferenceHashFor({ url: 'old.png', digest: 'a'.repeat(64) }, context.referenceUrl), '')
 })

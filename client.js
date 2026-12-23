@@ -2916,6 +2916,7 @@ window.__ModuleLoader__.load({
       const targetReference = String(overlay.targetReference || '')
       const targetPromptId = String(overlay.targetPromptId || '')
       const targetHash = String(overlay.targetHash || '')
+      if (overlay.sticky === true) return true
       if (!targetReference && !targetPromptId && !targetHash) return false
       if (targetReference && targetReference !== referenceUrl) return false
       if (targetPromptId && targetPromptId !== String((context && context.referenceJobId) || '')) return false
@@ -14009,11 +14010,13 @@ window.__ModuleLoader__.load({
                       type: 'button',
                       className: 'dshCanvasBtn',
                       title: stageOverlayBound
-                        ? '叠层与当前舞台匹配，仅预览时显示；点击清除（不改动底图）'
-                        : '叠层与当前舞台不匹配，已自动隐藏；点击清除（不改动底图）',
+                        ? (stageOverlay.sticky === true
+                            ? '粘性叠层：同画幅换图后继续显示；点击清除（不改动底图）'
+                            : '叠层与当前舞台匹配，仅预览时显示；点击清除（不改动底图）')
+                        : '叠层暂未显示（画幅或旧绑定不匹配）；点击清除（不改动底图）',
                       onClick: () => { void clearStageOverlay() },
                     },
-                    stageOverlayBound ? '清除叠层' : '清除叠层（不匹配已隐藏）',
+                    '清除叠层',
                   )
                 : null,
               h(
@@ -27825,11 +27828,13 @@ window.__ModuleLoader__.load({
                         boxSizing: 'border-box',
                       },
                       title: stageOverlayBound
-                        ? '叠层与当前舞台匹配，仅预览时显示；点击清除（不改动底图）'
-                        : '叠层与当前舞台不匹配，已自动隐藏；点击清除（不改动底图）',
+                        ? (stageOverlay.sticky === true
+                            ? '粘性叠层：同画幅换图后继续显示；点击清除（不改动底图）'
+                            : '叠层与当前舞台匹配，仅预览时显示；点击清除（不改动底图）')
+                        : '叠层暂未显示（画幅或旧绑定不匹配）；点击清除（不改动底图）',
                       onClick: () => { void clearStageOverlay() },
                     },
-                    stageOverlayBound ? '叠层已匹配 · 清除' : '叠层不匹配 · 清除',
+                    '清除叠层',
                   )
                 : null,
               h(

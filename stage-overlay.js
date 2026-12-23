@@ -1,9 +1,11 @@
 /**
  * Ephemeral, preview-only stage overlay supplied by an agent over local HTTP.
  *
- * This intentionally lives in memory: a DSH restart clears it, and a new
- * generation/ref change is rejected client-side by the stage binding. The
- * original stage image, drafts and generated outputs are never modified.
+ * This intentionally lives in memory: a DSH restart clears it. The original
+ * stage image, drafts and generated outputs are never modified. A legacy
+ * overlay binds to one reference/promptId/hash. An overlay with sticky=true
+ * stays visible at the same canvas size when only the stage image changes;
+ * the agent decides when to replace it.
  */
 
 import { createHash } from 'node:crypto'
@@ -146,12 +148,16 @@ export function createStageOverlayStore(options = {}) {
     }
     const targetReference = readTargetText(input.targetReference, 'targetReference', 8192)
     const targetPromptId = readTargetText(input.targetPromptId, 'targetPromptId', 512)
+    if (input.sticky !== undefined && typeof input.sticky !== 'boolean') {
+      throw overlayError('INVALID_STAGE_OVERLAY', 'sticky 必须是布尔值。')
+    }
+    const sticky = input.sticky === true
     let targetHash = readTargetText(input.targetHash, 'targetHash', 128).toLowerCase().replace(/^sha256:/, '')
     if (targetHash && !TARGET_HASH.test(targetHash)) {
       throw overlayError('INVALID_STAGE_OVERLAY', 'targetHash 必须是 20–64 位 SHA-256 十六进制串（可带 sha256: 前缀）。')
     }
-    if (!targetReference && !targetPromptId && !targetHash) {
-      throw overlayError('INVALID_STAGE_OVERLAY_BINDING', '必须至少提供 targetReference、targetPromptId、targetHash 之一，旧叠层才能绑定到当前底图。')
+    if (!sticky && !targetReference && !targetPromptId && !targetHash) {
+      throw overlayError('INVALID_STAGE_OVERLAY_BINDING', '非粘性叠层必须至少提供 targetReference、targetPromptId、targetHash 之一。')
     }
     const overlayHash = createHash('sha256').update(png).digest('hex')
     revision += 1
@@ -164,6 +170,7 @@ export function createStageOverlayStore(options = {}) {
       targetReference,
       targetPromptId,
       targetHash,
+      sticky,
       updatedAt: Date.now(),
     }
     bytes = png
